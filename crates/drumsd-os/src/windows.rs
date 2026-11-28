@@ -10,6 +10,7 @@
 //! Capture = stop, write the state, freeze the overlay (`blockdev-snapshot-sync`), continue: a saved state that
 //! children start from exactly like the clean one.
 
+use crate::adb::sh_quote;
 use crate::exec::{run, secs};
 use crate::http;
 use crate::qmp::Qmp;
@@ -32,6 +33,9 @@ fn d_ready() -> f64 {
 fn d_python() -> String {
     "python".into()
 }
+fn d_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowsCfg {
@@ -51,6 +55,11 @@ pub struct WindowsCfg {
     /// WindowsAgentArena's container gives the guest).
     #[serde(default)]
     pub user_net: String,
+    /// `restrict=on` on the user-mode network (default true): the guest reaches neither the host (QEMU relays the host
+    /// alias address to the host's 127.0.0.1, where other desktops' guest servers and drumsd listen) nor the outside.
+    /// The 127.0.0.1 forward to the guest server still works. false = the guest gets QEMU's NAT to the host and the net.
+    #[serde(default = "d_true")]
+    pub restrict_net: bool,
     #[serde(default = "d_gport")]
     pub guest_port: u16,
     #[serde(default = "d_ready")]
@@ -127,7 +136,8 @@ impl WinDesk {
             self.name.clone(),
             "-netdev".into(),
             format!(
-                "user,id=n0,hostfwd=tcp:127.0.0.1:{}-:{}{}{}",
+                "user,id=n0,{}hostfwd=tcp:127.0.0.1:{}-:{}{}{}",
+                if self.cfg.restrict_net { "restrict=on," } else { "" },
                 self.port,
                 self.cfg.guest_port,
                 if self.cfg.user_net.is_empty() { "" } else { "," },
@@ -155,7 +165,7 @@ impl WinDesk {
         self.child = Some(child);
         let mut q = Qmp::connect(&self.qmp_path(), 30.0).await?;
         let t_spawn = t0.elapsed().as_secs_f64();
-        q.cmd("migrate-incoming", json!({"uri": format!("exec:cat {}", self.image.state.display())})).await?;
+        q.cmd("migrate-incoming", json!({"uri": format!("exec:cat {}", sh_quote(&self.image.state.display().to_string()))})).await?;
         let st = q.wait_not_inmigrate(300.0).await?;
         if st != "running" {
             // -incoming leaves the VM paused only with -S; be explicit
@@ -287,7 +297,7 @@ impl WinDesk {
         let mut q = Qmp::connect(&self.qmp_path(), 5.0).await?;
         q.cmd("stop", json!({})).await?;
         let r = async {
-            q.cmd("migrate", json!({"uri": format!("exec:cat > {}", state.display())})).await?;
+            q.cmd("migrate", json!({"uri": format!("exec:cat > {}", sh_quote(&state.display().to_string()))})).await?;
             let m = q.wait_migrated(600.0).await?;
             let t_state = t0.elapsed().as_secs_f64();
             std::fs::copy(self.vars_path(), &vars).map_err(|e| format!("vars copy: {e}"))?;
