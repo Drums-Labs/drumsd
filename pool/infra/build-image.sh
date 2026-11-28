@@ -11,6 +11,6 @@ sudo install -d /opt/drums-t3
 sudo install -m 0755 "$HERE/guard.sh" "$HERE/host-firstboot.sh" "$HERE/ami-prep.sh" /opt/drums-t3/
 sudo install -m 0644 "$PUB" /opt/drums-t3/coordinator.pub
 grep -qF "$(cat "$PUB")" ~/.ssh/authorized_keys || cat "$PUB" >> ~/.ssh/authorized_keys
-sudo cp /var/lib/drums/install-receipt.json /tmp/install-receipt.json; sudo chmod 644 /tmp/install-receipt.json
+R=$(mktemp); sudo cp /var/lib/drums/install-receipt.json "$R"; sudo chown "$(id -u)" "$R"; chmod 644 "$R"; echo "install receipt: $R"
 sudo bash /opt/drums-t3/ami-prep.sh
 echo BUILD-IMAGE-DONE

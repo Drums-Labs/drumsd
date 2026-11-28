@@ -68,7 +68,10 @@ async def region_net(call, region, run, ssh_cidr):
                "TagSpecifications": [{"ResourceType": "security-group", "Tags": tags(run, "net", name)}]}))["GroupId"]
         await call("ec2", "AuthorizeSecurityGroupIngress", region, {"GroupId": gid, "IpPermissions": [
             {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": ssh_cidr, "Description": "operator"}]},
-            {"IpProtocol": "-1", "UserIdGroupPairs": [{"GroupId": gid, "Description": "pool hosts in this region"}]}]})
+            # between members (the coordinator and the pool hosts) only what the coordinator uses: ssh to same-region
+            # hosts by private IP (run_scale.py) and the drumsd API, not every port
+            {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "UserIdGroupPairs": [{"GroupId": gid, "Description": "coordinator ssh, pool members"}]},
+            {"IpProtocol": "tcp", "FromPort": 7070, "ToPort": 7070, "UserIdGroupPairs": [{"GroupId": gid, "Description": "drumsd API, pool members"}]}]})
     return subnets, gid
 
 

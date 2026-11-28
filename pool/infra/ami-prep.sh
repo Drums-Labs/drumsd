@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run on the builder after `install.sh --remote` succeeded: turn the installed host into a T3 host image (AMI).
-# Leaves everything install.sh put on disk (image, verified marker, criu, drumsd, OSWorld checkers, configs, token),
+# Leaves everything install.sh put on disk (image, verified marker, criu, drumsd, OSWorld checkers, configs) except the
+# API token, which host-firstboot.sh generates per host,
 # removes run-time state, and makes the Drums units start only from the first-boot script (host-firstboot.sh), which
 # sizes the state tmpfs and restore permits for the instance it boots on.
 set -euo pipefail
@@ -17,6 +18,8 @@ rm -rf $D/journal/* $D/forgotten $D/state/* $D/image-mount.json $D/bringup.json
 rm -f /etc/drums-guard/hold /etc/drums-guard/config /run/drums-guard-idle-since
 systemctl disable -q --now drums-guard-idle.timer 2>/dev/null || true
 rm -f /home/ubuntu/.ssh/authorized_keys.bak
+# the builder's API token must not ship in the image: every host from it would share one key to the API
+shred -u /etc/drums/token 2>/dev/null || rm -f /etc/drums/token
 cloud-init clean --logs >/dev/null 2>&1 || true
 journalctl --rotate >/dev/null 2>&1; journalctl --vacuum-time=1s >/dev/null 2>&1 || true
 sync

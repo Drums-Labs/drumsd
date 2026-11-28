@@ -12,7 +12,15 @@ RUST=$(python3 -c "import json; print(json.load(open('$REPO/install/lock.json'))
 [ -x /opt/drums/rust/bin/cargo ] && export RUSTUP_HOME=/opt/drums/rust CARGO_HOME=/opt/drums/rust PATH=/opt/drums/rust/bin:$PATH
 if ! command -v cargo >/dev/null || ! cargo --version | grep -q "$RUST"; then
   export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
-  [ -x /opt/cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain "$RUST" >/dev/null
+  if [ ! -x /opt/cargo/bin/cargo ]; then
+    # the pinned, hash-checked rustup-init from install/lock.json, not `curl | sh`
+    RI="$(mktemp -d)/rustup-init"
+    eval "$(python3 -c "import json; f=json.load(open('$REPO/install/lock.json'))['files']['rustup_init']; print('RU=%s RS=%s' % (f['url'], f['sha256']))")"
+    curl -sSfL -o "$RI" "$RU"
+    echo "$RS  $RI" | sha256sum -c --quiet - || { echo "rustup-init sha256 mismatch" >&2; exit 1; }
+    chmod +x "$RI"; "$RI" -y -q --profile minimal --default-toolchain "$RUST" >/dev/null
+    rm -rf "$(dirname "$RI")"
+  fi
   export PATH=/opt/cargo/bin:$PATH
 fi
 apt-get install -y -q build-essential pkg-config >/dev/null 2>&1 || true
