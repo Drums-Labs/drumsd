@@ -346,6 +346,8 @@ mod tests {
         if pid == 0 {
             // exit codes say which check failed: 1 load, 2 keyctl, 3 io_uring_setup, 4 an allowed call
             let eperm = |r: libc::c_long| r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            // drumsd loads it as root; a non-root test process needs no_new_privs to load a filter (this child only)
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             let code = if load_seccomp().is_err() {
                 1
             } else if !eperm(unsafe { libc::syscall(libc::SYS_keyctl, 0, 0, 0, 0, 0) }) {

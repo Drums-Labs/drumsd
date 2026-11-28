@@ -90,7 +90,8 @@ jobs:
           sha256sum "$tb" > "$tb.sha256"
           cat "$tb.sha256"
           cp "$GITHUB_WORKSPACE/drumsd/install/verify-release.sh" .
-          bash verify-release.sh "$tb"
+          # not signed yet (the sign job does that): this checks the checksum only
+          bash verify-release.sh --allow-unsigned "$tb"
           # make-release.sh already ran it; again here so the gate is visible in the log right before upload
           python3 "$GITHUB_WORKSPACE/drumsd/install/check-release.py" "$tb"
           echo "name=$tb" >> "$GITHUB_OUTPUT"
@@ -143,7 +144,7 @@ jobs:
             echo "Verify before you unpack (docs/install.md):"
             echo
             echo '```'
-            echo "bash verify-release.sh --require-signature $TB"
+            echo "bash verify-release.sh --tag $TAG $TB"
             echo '```'
             echo
             echo "sha256: $(cut -d' ' -f1 "$TB.sha256")"
