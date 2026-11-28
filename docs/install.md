@@ -26,12 +26,25 @@ built by this repository's `.github/workflows/release.yml` on a `v*` tag, with n
 ```bash
 V=vX.Y.Z   # the release you want
 gh release download "$V" -R Drums-Labs/drumsd   # or download the four files from the releases page
-bash verify-release.sh --require-signature drums-release-*.tar.gz
+bash verify-release.sh --tag "$V" drums-release-*.tar.gz
+```
+
+A missing signature, or a missing cosign, refuses. `--tag` pins the signature to that exact tag, so an older signed
+release cannot pass as the one you asked for.
+
+`verify-release.sh` comes from the same release page as the tarball, so someone who can replace the release's files
+can replace it too. To check the signature without it, run cosign yourself:
+
+```bash
+cosign verify-blob --bundle drums-release-*.tar.gz.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/Drums-Labs/drumsd/.github/workflows/release.yml@refs/tags/$V" \
+  drums-release-*.tar.gz
 ```
 
 > **v0.2.2 is not signed.** It was built outside the release workflow, so it has no `.sigstore.json`. For v0.2.2, run
-> `bash verify-release.sh drums-release-*.tar.gz` without `--require-signature`: it checks the sha256 and warns that no
-> signature was checked. The sha256 is in the release notes. Signed releases resume with the next tag.
+> `bash verify-release.sh --allow-unsigned drums-release-*.tar.gz`: it checks the sha256 and warns that no signature
+> was checked. Compare the sha256 with the one in the release notes. Signed releases resume with the next tag.
 
 Expected output (the hash is the release's own):
 
@@ -41,8 +54,8 @@ Expected output (the hash is the release's own):
 ```
 
 Anything else ends in `[verify-release] REFUSED: ...` and exit status 1: do not install that tarball. Without cosign,
-leave out `--require-signature`: the checksum is still checked, and a warning says the signature was not. The
-same check by hand:
+`--allow-unsigned` still checks the checksum and warns that the signature was not checked; that proves the download is
+intact, not who built it. The checksum check by hand:
 
 ```bash
 sha256sum -c drums-release-*.tar.gz.sha256
