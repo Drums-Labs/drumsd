@@ -141,10 +141,19 @@ def measure(c, env, window_s, label):
                 measured_env_valid_at_end=valid, rows=rows)
 
 
-def cgroup_of(env_id):
-    short = env_id.split("-")[-1]
-    d = sh(f"find /sys/fs/cgroup -maxdepth 6 -type d -name '*{short}*' 2>/dev/null | head -1").strip()
-    return d
+def cgroup_of(env):
+    """The env's cgroup as the operator sees it: the init's cgroup, walked up to the per-env '-pool.scope' that holds
+    the env's limits (cpu.max, memory.max, pids.max) and aggregates every restore of it."""
+    try:
+        pid = (env.record or {}).get("init_pid") or env.refresh().get("init_pid")
+        rel = open(f"/proc/{pid}/cgroup").read().strip().split("::", 1)[1]
+    except Exception:
+        return ""
+    d = "/sys/fs/cgroup" + rel
+    up = d
+    while up.startswith("/sys/fs/cgroup/") and not up.endswith("-pool.scope"):
+        up = os.path.dirname(up)
+    return up if up.endswith("-pool.scope") else d
 
 
 def cgroup_evidence(d):
@@ -183,7 +192,7 @@ def main():
             except Exception: pass
     rep["background_envs_up"] = len(bg_envs)
     m = c.create(); m.wait_valid(timeout=180)
-    rep["measured_env"] = m.id; rep["measured_cgroup"] = cgroup_evidence(cgroup_of(m.id))
+    rep["measured_env"] = m.id; rep["measured_cgroup"] = cgroup_evidence(cgroup_of(m))
     samp = Sampler(c); samp.start()
     bg = Background(bg_envs); bg.start()
 
@@ -192,7 +201,7 @@ def main():
         hostile = None
         if attack_cmd:
             hostile = c.create(); hostile.wait_valid(timeout=180)
-            w["hostile_env"] = hostile.id; d = cgroup_of(hostile.id); w["hostile_cgroup_dir"] = d
+            w["hostile_env"] = hostile.id; d = cgroup_of(hostile); w["hostile_cgroup_dir"] = d
             w["hostile_cgroup_before"] = cgroup_evidence(d)
             r = hostile.step({"type": "execute", "command": ["bash", "-lc", attack_cmd]}, check=False).get("result") or {}
             w["attack_launch_rc"] = r.get("returncode"); w["attack_launched_at"] = time.time()
@@ -202,7 +211,7 @@ def main():
             w["hostile_cgroup_after"] = cgroup_evidence(w["hostile_cgroup_dir"])
             try:
                 r = hostile.step({"type": "execute", "command": ["bash", "-lc", INSIDE[name]]}, check=False).get("result") or {}
-                w["hostile_inside"] = (r.get("stdout") or "")[:600]; w["hostile_inside_rc"] = r.get("returncode")
+                w["hostile_inside"] = (r.get("stdout") or r.get("output") or "")[:600]; w["hostile_inside_rc"] = r.get("returncode")
             except Exception as e:
                 w["hostile_inside"] = f"(could not act in hostile env: {type(e).__name__}: {str(e)[:150]})"
             try: w["hostile_gates"] = hostile.gates().get("validity")
