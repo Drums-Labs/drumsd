@@ -260,14 +260,15 @@ def main():
     json.dump(hosts, open(os.path.join(run.out, "hosts.json"), "w"), indent=1)
 
     # ---------------------------------------------------------------- 2. control plane + observability
-    tokf = "/etc/drums-pool/token"
-    if not os.path.exists(tokf):
-        import secrets
-        fd = os.open(tokf, os.O_WRONLY | os.O_CREAT, 0o600)
-        os.write(fd, secrets.token_urlsafe(32).encode())
-        os.close(fd)
+    tokf, admf = "/etc/drums-pool/token", "/etc/drums-pool/admin-token"
+    for f in (tokf, admf):
+        if not os.path.exists(f):
+            import secrets
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT, 0o600)
+            os.write(fd, secrets.token_urlsafe(32).encode())
+            os.close(fd)
     token = open(tokf).read().strip()
-    cfg = {"listen": "127.0.0.1:7080", "token_file": tokf, "hosts": specs, "warm_per_host": a.warm_per_host, "max_load_per_cpu": a.max_load_per_cpu, "max_inflight_per_host": a.max_inflight_per_host,
+    cfg = {"listen": "127.0.0.1:7080", "token_file": tokf, "admin_token_file": admf, "hosts": specs, "warm_per_host": a.warm_per_host, "max_load_per_cpu": a.max_load_per_cpu, "max_inflight_per_host": a.max_inflight_per_host,
            "event_log": os.path.join(run.out, "pool-events.jsonl"), "default_idle_timeout_s": 900}
     json.dump(cfg, open("/etc/drums-pool/pool.json", "w"), indent=1)
     json.dump(cfg, open(os.path.join(run.out, "pool-config.json"), "w"), indent=1)
