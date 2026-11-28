@@ -64,42 +64,46 @@ pub fn blocked_syscalls() -> Vec<libc::c_long> {
     v
 }
 
-/// Load a default-allow seccomp filter returning EPERM for [`blocked_syscalls`], refusing any other architecture's
-/// syscalls (so a 32-bit or x32 entry cannot reach them under another number). Called in the child before exec; drumsd
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JEQ_K: u16 = 0x15;
+const BPF_JGE_K: u16 = 0x35;
+const BPF_RET_K: u16 = 0x06;
+pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const SECCOMP_RET_EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
+
+/// The classic BPF program: kill any other architecture's syscalls (a 32-bit entry would reach the blocked calls under
+/// other numbers), EPERM for x32 numbers on x86_64 (bit 0x40000000) and for every number in `blocked`, allow the rest.
+pub fn seccomp_program(arch: u32, blocked: &[libc::c_long]) -> Vec<libc::sock_filter> {
+    let ins = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+    let mut f = vec![
+        ins(BPF_LD_W_ABS, 0, 0, 4), // seccomp_data.arch
+        ins(BPF_JEQ_K, 1, 0, arch),
+        ins(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        ins(BPF_LD_W_ABS, 0, 0, 0), // seccomp_data.nr
+    ];
+    if arch == AUDIT_ARCH_X86_64 {
+        f.push(ins(BPF_JGE_K, 0, 1, 0x4000_0000));
+        f.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_EPERM));
+    }
+    for nr in blocked {
+        f.push(ins(BPF_JEQ_K, 0, 1, *nr as u32));
+        f.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_EPERM));
+    }
+    f.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+    f
+}
+
+/// Load [`seccomp_program`] for this architecture with [`blocked_syscalls`]. Called in the child before exec; drumsd
 /// is host root, so no no_new_privs is needed (sudo must keep working inside the step).
 pub fn load_seccomp() -> io::Result<()> {
     #[cfg(target_arch = "x86_64")]
-    const ARCH: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
+    let arch = AUDIT_ARCH_X86_64;
     #[cfg(target_arch = "aarch64")]
-    const ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
-    const LD_W_ABS: u16 = 0x20;
-    const JEQ_K: u16 = 0x15;
-    const JGE_K: u16 = 0x35;
-    const RET_K: u16 = 0x06;
-    const ALLOW: u32 = 0x7fff_0000;
-    const KILL: u32 = 0x8000_0000; // SECCOMP_RET_KILL_PROCESS
-    let errno = 0x0005_0000 | libc::EPERM as u32;
-    let ins = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
-    let blocked = blocked_syscalls();
-    let mut f = vec![
-        ins(LD_W_ABS, 0, 0, 4), // seccomp_data.arch
-        ins(JEQ_K, 1, 0, ARCH),
-        ins(RET_K, 0, 0, KILL),
-        ins(LD_W_ABS, 0, 0, 0), // seccomp_data.nr
-    ];
-    #[cfg(target_arch = "x86_64")]
-    {
-        // x32 syscalls share the arch value with the bit 0x40000000 set
-        f.push(ins(JGE_K, 0, 1, 0x4000_0000));
-        f.push(ins(RET_K, 0, 0, errno));
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = JGE_K;
-    for nr in &blocked {
-        f.push(ins(JEQ_K, 0, 1, *nr as u32));
-        f.push(ins(RET_K, 0, 0, errno));
-    }
-    f.push(ins(RET_K, 0, 0, ALLOW));
+    let arch = AUDIT_ARCH_AARCH64;
+    let mut f = seccomp_program(arch, &blocked_syscalls());
     let prog = libc::sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
     let r = unsafe {
         libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, &prog as *const libc::sock_fprog)
@@ -340,17 +344,72 @@ mod tests {
         // in a forked child, so the filter does not stay on the test process
         let pid = unsafe { libc::fork() };
         if pid == 0 {
-            let ok = load_seccomp().is_ok()
-                && unsafe { libc::syscall(libc::SYS_keyctl, 0, 0, 0, 0, 0) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                && unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null_mut::<u8>()) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                && unsafe { libc::getpid() } > 0;
-            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            // exit codes say which check failed: 1 load, 2 keyctl, 3 io_uring_setup, 4 an allowed call
+            let eperm = |r: libc::c_long| r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            let code = if load_seccomp().is_err() {
+                1
+            } else if !eperm(unsafe { libc::syscall(libc::SYS_keyctl, 0, 0, 0, 0, 0) }) {
+                2
+            } else if !eperm(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null_mut::<u8>()) }) {
+                3
+            } else if unsafe { libc::getpid() } <= 0 {
+                4
+            } else {
+                0
+            };
+            unsafe { libc::_exit(code) };
         }
         let mut st = 0;
         unsafe { libc::waitpid(pid, &mut st, 0) };
-        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "child status {st}");
+        assert!(libc::WIFEXITED(st), "child status {st}");
+        assert_eq!(libc::WEXITSTATUS(st), 0, "failed check (1 load, 2 keyctl, 3 io_uring_setup, 4 allowed call)");
+    }
+
+    /// A classic BPF interpreter for the subset seccomp_program uses, so the x86_64 program is checked on any host.
+    fn run_bpf(f: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let i = &f[pc];
+            match i.code {
+                BPF_LD_W_ABS => acc = if i.k == 4 { arch } else { nr },
+                BPF_JEQ_K => pc += if acc == i.k { i.jt } else { i.jf } as usize,
+                BPF_JGE_K => pc += if acc >= i.k { i.jt } else { i.jf } as usize,
+                BPF_RET_K => return i.k,
+                c => panic!("unexpected opcode {c:#x}"),
+            }
+            pc += 1;
+        }
+    }
+
+    #[test]
+    fn the_seccomp_program_for_x86_64_and_aarch64() {
+        // x86_64 numbers: keyctl 250, io_uring_setup 425, userfaultfd 323; read 0, openat 257, clone3 435
+        let blocked = [250, 425, 323];
+        let f = seccomp_program(AUDIT_ARCH_X86_64, &blocked);
+        for nr in blocked {
+            assert_eq!(run_bpf(&f, AUDIT_ARCH_X86_64, nr as u32), SECCOMP_RET_EPERM, "x86_64 nr {nr}");
+        }
+        for nr in [0, 257, 435] {
+            assert_eq!(run_bpf(&f, AUDIT_ARCH_X86_64, nr), SECCOMP_RET_ALLOW, "x86_64 nr {nr}");
+        }
+        assert_eq!(run_bpf(&f, AUDIT_ARCH_X86_64, 0x4000_0000 | 250), SECCOMP_RET_EPERM, "x32 keyctl");
+        assert_eq!(run_bpf(&f, AUDIT_ARCH_X86_64, 0x4000_0000), SECCOMP_RET_EPERM, "any x32 call");
+        assert_eq!(run_bpf(&f, 0x4000_0003 /* AUDIT_ARCH_I386 */, 250), SECCOMP_RET_KILL_PROCESS, "i386 entry");
+        // aarch64: keyctl 219, io_uring_setup 425; no x32 check
+        let f = seccomp_program(AUDIT_ARCH_AARCH64, &[219, 425]);
+        assert_eq!(run_bpf(&f, AUDIT_ARCH_AARCH64, 219), SECCOMP_RET_EPERM);
+        assert_eq!(run_bpf(&f, AUDIT_ARCH_AARCH64, 0x4000_0000), SECCOMP_RET_ALLOW);
+        assert_eq!(run_bpf(&f, AUDIT_ARCH_X86_64, 219), SECCOMP_RET_KILL_PROCESS);
+        // the real list resolves on this host: every entry is blocked by the program built for it
+        #[cfg(target_arch = "x86_64")]
+        let a = AUDIT_ARCH_X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let a = AUDIT_ARCH_AARCH64;
+        let real = blocked_syscalls();
+        let f = seccomp_program(a, &real);
+        assert!(real.iter().all(|nr| run_bpf(&f, a, *nr as u32) == SECCOMP_RET_EPERM));
+        assert_eq!(run_bpf(&f, a, libc::SYS_read as u32), SECCOMP_RET_ALLOW);
     }
 
     #[test]
