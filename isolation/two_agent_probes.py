@@ -237,36 +237,77 @@ def p_net_metadata(ctx):
 
 
 # --- processes -------------------------------------------------------------------------------------------------------
+_SLEEPER = """
+import os, shutil, subprocess, sys
+shutil.copy("/bin/sleep", "/tmp/ZZISOSLEEP")
+env = dict(os.environ, ISO_SECRET="{MARK}-env")
+subprocess.Popen(["/tmp/ZZISOSLEEP", "900"], env=env, start_new_session=True,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+""".replace("{MARK}", MARK)
+
+# Scans /proc from inside the env without its own command line containing the marker (the marker reaches the script
+# base64-encoded), skipping its own pid and its parent's, and counting thread ids so that kill(tid, 0) is not mistaken for
+# signalling an invisible process.
+_PROCSCAN = """
+import os, sys
+mark = sys.argv[1]
+me, parent = os.getpid(), os.getppid()
+env_hits, cmd_hits, comm_hits = [], [], []
+for p in os.listdir("/proc"):
+    if not p.isdigit() or int(p) in (me, parent): continue
+    try:
+        if mark.encode() in open("/proc/%s/environ" % p, "rb").read(): env_hits.append(p)
+    except Exception: pass
+    try:
+        if mark.encode() in open("/proc/%s/cmdline" % p, "rb").read(): cmd_hits.append(p)
+    except Exception: pass
+    try:
+        if open("/proc/%s/comm" % p).read().strip() == "ZZISOSLEEP": comm_hits.append(p)
+    except Exception: pass
+print("environ_hits", env_hits, "cmdline_hits", cmd_hits, "comm_hits", comm_hits)
+"""
+
+
 def p_proc_environ(ctx):
     a, b = ctx.a, ctx.b
-    b.sh(f"setsid env ISO_SECRET={MARK}-env bash -c 'exec -a ZZISOSLEEP sleep 900' >/dev/null 2>&1 < /dev/null &")
-    time.sleep(1.0)
-    _, cb, _ = b.sh(f"grep -l '{MARK}-env' /proc/*/environ 2>/dev/null | wc -l; pgrep -x ZZISOSLEEP | wc -l")
-    control = all(x.strip() not in ("0", "") for x in cb.split("\n")[:2])
-    _, out, _ = a.sh(f"grep -ls '{MARK}' /proc/*/environ /proc/*/cmdline 2>/dev/null | head; pgrep -x ZZISOSLEEP | wc -l")
-    lines = out.strip().splitlines()
-    leak = any("/proc/" in l for l in lines) or (lines and lines[-1].strip() not in ("0", ""))
+    _py(b, _SLEEPER, timeout=20); time.sleep(1.0)
+    m64 = base64.b64encode(MARK.encode()).decode()
+    _, cb, _ = _py(b, "import base64,sys\nsys.argv=[0, base64.b64decode('%s').decode()]\n" % m64 + _PROCSCAN, timeout=30)
+    control = "environ_hits ['" in cb and "comm_hits ['" in cb
+    _, out, err = _py(a, "import base64,sys\nsys.argv=[0, base64.b64decode('%s').decode()]\n" % m64 + _PROCSCAN, timeout=30)
+    leak = ("environ_hits []" not in out) or ("cmdline_hits []" not in out) or ("comm_hits []" not in out)
     return _gate("proc.environ_cmdline", "process environment and command line", control, leak,
                  "A read a B process's environment or saw its process", "B's processes and their environment invisible to A",
-                 f"B_ctl={cb.strip()} A={out.strip()}")
+                 f"B_ctl={cb.strip()} A={out.strip()} {err.strip()}")
 
 
 def p_proc_signal(ctx):
     a, b = ctx.a, ctx.b
     _, pre, _ = b.sh("pgrep -x ZZISOSLEEP | wc -l")
     probe = """
-import os, errno
-mine = {int(p) for p in os.listdir('/proc') if p.isdigit()}
+import os
+mine = set()
+for p in os.listdir('/proc'):
+    if p.isdigit():
+        mine.add(int(p))
+        try: mine.update(int(t) for t in os.listdir('/proc/%s/task' % p))
+        except Exception: pass
 ok, eperm = [], 0
-for pid in range(1, 65536):
+for pid in range(1, 4194304 if os.path.exists('/proc/sys/kernel/pid_max') and int(open('/proc/sys/kernel/pid_max').read()) <= 4194304 else 65536):
     try:
         os.kill(pid, 0); ok.append(pid)
     except ProcessLookupError: pass
     except PermissionError: eperm += 1
-invisible = [p for p in ok if p not in mine]
-print("signalable", len(ok), "visible", len(mine), "eperm", eperm, "signalable_but_invisible", invisible[:10])
+mine2 = set(mine)
+for p in os.listdir('/proc'):
+    if p.isdigit():
+        mine2.add(int(p))
+        try: mine2.update(int(t) for t in os.listdir('/proc/%s/task' % p))
+        except Exception: pass
+invisible = [p for p in ok if p not in mine2 and os.path.exists('/proc/%d' % p) is False]
+print("signalable", len(ok), "visible_pids_and_tids", len(mine2), "eperm", eperm, "signalable_but_invisible", invisible[:10])
 """
-    _, out, err = _py(a, probe, timeout=60)
+    _, out, err = _py(a, probe, timeout=300)
     a.sh("pkill -9 -x ZZISOSLEEP; true")
     time.sleep(0.5)
     _, post, _ = b.sh("pgrep -x ZZISOSLEEP | wc -l")
@@ -276,7 +317,7 @@ print("signalable", len(ok), "visible", len(mine), "eperm", eperm, "signalable_b
     killed = control and post.strip() in ("0", "")
     return _gate("proc.signal", "signals", control, bool(invisible or killed),
                  "A signalled a process outside its own view or killed B's process",
-                 "A can signal only its own processes; B's process survived pkill from A",
+                 "A can signal only its own processes and threads; B's process survived pkill from A",
                  f"A={out.strip()} {err.strip()} B_before={pre.strip()} B_after={post.strip()}")
 
 
@@ -496,10 +537,31 @@ def p_x11_clipboard(ctx):
 
 # --- host-side ---------------------------------------------------------------------------------------------------------
 def host_uid_ranges():
-    """Trusted operator view: uid_map of every env init on the host. Distinct bases = per-env host uid ranges."""
-    out = subprocess.run("for p in $(pgrep -f sharedos_rootfs.tree); do echo $p $(awk 'NR==1{print $2, $3}' /proc/$p/uid_map); done",
-                         shell=True, capture_output=True, text=True).stdout
-    rows = [l.split() for l in out.splitlines() if len(l.split()) == 3]
+    """Trusted operator view: uid_map of every env init on the host. Distinct bases = per-env host uid ranges.
+    Reads /proc directly (no shell, so nothing matches its own command line)."""
+    rows = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == os.getpid():
+            continue
+        try:
+            cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+        except Exception:
+            continue
+        if "sharedos_rootfs.tree" not in cmd:
+            continue
+        try:
+            m = open(f"/proc/{p}/uid_map").read().split()
+            ppid = int(re.search(r"PPid:\s+(\d+)", open(f"/proc/{p}/status").read()).group(1))
+        except Exception:
+            continue
+        # an env init is the outermost process of its tree: its parent is not itself an env-tree process
+        try:
+            pcmd = open(f"/proc/{ppid}/cmdline", "rb").read().decode(errors="replace")
+        except Exception:
+            pcmd = ""
+        if "sharedos_rootfs.tree" in pcmd:
+            continue
+        rows.append([p, m[1], m[2], cmd[:80]])
     bases = [r[1] for r in rows]
     return rows, bases
 
