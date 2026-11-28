@@ -10,12 +10,13 @@ The hardening is set up when the clean checkpoint is provisioned, and every env 
 | control | what it does |
 |---|---|
 | user namespace | uid/gid 0..65535 in the env map to an unprivileged host range of 65536 ids, one range per env (below). Root inside an env owns nothing on the host. Its capabilities count only inside its own namespaces. |
-| capability bounding set | Cut to 18 desktop capabilities (`CapBnd 0x28ac65ff`). `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` and the rest are dropped, so no process in the env can gain them back, even through file capabilities. |
+| capability bounding set | Cut to 18 desktop capabilities (`CapBnd 0x28ac65ff`). `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` and the rest are dropped, so no process in the env can gain them back, even through file capabilities. A process that makes a *new* user namespace inside the env (`unshare -U`, which Chrome's sandbox needs) gets a full set again, but only over namespaces it creates itself: never over the env's own network namespace and its firewall. |
 | no_new_privs | Set on the env's init, so every process in the env inherits it. setuid/setgid bits and file capabilities give no extra privilege. |
-| seccomp | A default-allow blocklist (`Seccomp: 2`). `init_module`, `finit_module`, `kexec_load`, `bpf`, `perf_event_open`, `keyctl`, `open_by_handle_at` and similar calls return `EPERM`. Chrome's own sandbox still builds under it. |
+| seccomp | A default-allow blocklist (`Seccomp: 2`). `init_module`, `finit_module`, `kexec_load`, `bpf`, `perf_event_open`, `keyctl`, `open_by_handle_at`, `io_uring_*`, `userfaultfd` and similar calls return `EPERM`. Chrome's own sandbox still builds under it. |
 | metadata firewall | nft rules in the env's network namespace drop traffic to 169.254.0.0/16 (cloud metadata), link-local and host-local ranges. They are loaded before the capability drop, so nothing in the env can change them. |
 | network | An env has loopback only, with no route out (see [actions-and-observations.md](actions-and-observations.md)). |
 | cgroup | Each env is a leaf of its own cgroup v2 slice: `cpu.max`, `memory.max` (and `memory.swap.max`), OOM accounting per env; the `cgroup` gate checks the limits and that every process of the env's pid namespace is inside it. |
+| privileged setup steps | A task setup step that needs `sudo` runs as drumsd's trusted provisioning (`crates/drumsd-linux/src/provision.rs`), without `no_new_privs` so sudo works, but under the env's seccomp blocklist and capability bounding set. drumsd refuses such a step when `kernel.yama.ptrace_scope` is 0 (the installer sets 1), because the agent's processes have the same uid and could otherwise ptrace the step. |
 | no privilege escalation for the agent | The desktop user is in no administrator group and every process it drives has `no_new_privs`, so `sudo`, `su`, `pkexec`, setuid bits and file capabilities give nothing. A task whose setup needs root runs that step as drumsd's trusted provisioning, never through the agent; the three OSWorld tasks that need the *agent* to act as root are refused (`task_unsupported`, `UNSUPPORTED_AGENT_ROOT` in `crates/drumsd/src/manager.rs`). |
 
 What the installer sets up for this:
@@ -99,3 +100,18 @@ them stale.
 
 The hardened profile has been the default since RC1 (v0.2.0); the opt-out is for your own scripted policies on a host
 nobody else uses.
+
+## Windows and Android desktops (`drumsd serve-os`)
+
+These run as VMs or containers next to drumsd, not in the Linux env profile above. What holds for them:
+- **Windows (QEMU):** the user-mode network is `restrict=on` by default (`windows.restrict_net`). The guest cannot reach
+  the host: without it, QEMU relays the host alias address (`20.20.20.1`) to the host's `127.0.0.1`, where drumsd and
+  the other desktops' unauthenticated guest servers listen. The guest also has no internet then; set
+  `restrict_net: false` only for tasks that need it, on a host serving one tenant. A saved state id is
+  `[A-Za-z0-9_-]{1,64}`: it names a directory and is part of the QEMU migration command.
+- **Android:** the `shell` step action runs as root in the device, and a redroid container is privileged, so it is
+  root on the host. It is refused unless the pool sets `android.agent_shell: true`, which is meant for trusted harness
+  runs (oracle shell steps) only. Screen actions (`tap`, `input_text`, `key`, `open_app`, ...) quote their arguments.
+- **Not done yet:** redroid still runs `--privileged` on Docker's default bridge, so containers can reach each other's
+  adbd. The emulator's console port has no auth token. Treat an Android host as one tenant, with model actions limited
+  to the screen actions.

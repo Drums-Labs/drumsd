@@ -91,7 +91,7 @@ MEM_GIB=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 ))
 # the tarball this directory came from, when it is still next to it: checksum (and signature) before anything runs
 TARBALL="$(dirname "$REL")/$(basename "$REL").tar.gz"
 if [ -f "$TARBALL" ]; then
-  VR=(bash "$REL/install/verify-release.sh"); [ "$REQSIG" = 0 ] || VR+=(--require-signature)
+  VR=(bash "$REL/install/verify-release.sh"); [ "$REQSIG" = 0 ] && VR+=(--allow-unsigned) || VR+=(--require-signature)
   "${VR[@]}" "$TARBALL" || die "release tarball $(basename "$TARBALL") did not verify (install/verify-release.sh): do not install it"
 elif [ "$REQSIG" = 1 ]; then
   die "--require-signature: put $(basename "$TARBALL") with its .sha256 and .sigstore.json next to $(basename "$REL")/"
@@ -144,6 +144,10 @@ fs.inotify.max_user_watches = 4194304
 # one r8i.16xlarge (one smoke run). Pipe buffers are charged to the writer's memory cgroup (the env's), so memory.max
 # still bounds them; 0 = no soft limit.
 fs.pipe-user-pages-soft = 0
+# A privileged setup step runs as the desktop user without no_new_privs while agent processes may be alive; with
+# Yama scope 1 a process can only ptrace its own descendants, so the agent cannot take over the step. drumsd refuses
+# privileged steps when this is 0.
+kernel.yama.ptrace_scope = 1
 EOF
 sysctl -q --system
 # the hardened slot profile: root (the launcher) may map the slots' host uid/gid ranges (newuidmap enforces this even for
@@ -225,9 +229,11 @@ phase criu $t
 t=$(date +%s)
 export RUSTUP_HOME="$O/rust" CARGO_HOME="$O/rust"
 if [ ! -x "$O/rust/bin/cargo" ]; then
-  curl -sSfL -o /tmp/rustup-init "$(lk files.rustup_init.url)"
-  echo "$(lk files.rustup_init.sha256)  /tmp/rustup-init" | sha256sum -c --quiet - || die "rustup-init sha256 mismatch"
-  chmod +x /tmp/rustup-init && /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain "$(lk rust_toolchain)" > "$D/rustup.log" 2>&1 || die "rustup"
+  RI="$(mktemp -d)/rustup-init"   # not a fixed /tmp path: root runs what is there
+  curl -sSfL -o "$RI" "$(lk files.rustup_init.url)"
+  echo "$(lk files.rustup_init.sha256)  $RI" | sha256sum -c --quiet - || die "rustup-init sha256 mismatch"
+  chmod +x "$RI" && "$RI" -y -q --no-modify-path --profile minimal --default-toolchain "$(lk rust_toolchain)" > "$D/rustup.log" 2>&1 || die "rustup"
+  rm -rf "$(dirname "$RI")"
 fi
 say "drumsd: building with Rust $(lk rust_toolchain) (--locked)"
 (cd "$O/src/drumsd" && with_progress "drumsd build" "$O/rust/bin/cargo" build -q --release --locked) > "$D/drumsd-build.log" 2>&1 || { tail -30 "$D/drumsd-build.log"; die "drumsd build"; }

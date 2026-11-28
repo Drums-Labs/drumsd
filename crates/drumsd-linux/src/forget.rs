@@ -112,6 +112,9 @@ pub fn forget(state_dir: &Path, forgotten_dir: &Path, dir: &Path, name: &str, di
     fs::create_dir_all(&staging)?;
     let staged = staging.join(name);
     fs::rename(dir, &staged)?;
+    // Seal it: the slot dir is `0710 root:<base>`, and its uid range is free for the next env as soon as the slot dir
+    // is gone from the state dir; a process escaped from that next env (same host gids) must not enter this one.
+    seal(&staged)?;
     let bytes = dir_bytes(&staged);
     let mut class = Class::Full;
     let mut done = None;
@@ -140,6 +143,15 @@ pub fn forget(state_dir: &Path, forgotten_dir: &Path, dir: &Path, name: &str, di
             Ok(Forgotten { at: fallback, archived: false, class: Class::Full, bytes_on_tmpfs: bytes, archive_bytes: 0, error: Some(e.to_string()) })
         }
     }
+}
+
+/// `0700 root:root` on the top directory only (no recursion: entering it is what a sealed dir refuses).
+fn seal(d: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        std::os::unix::fs::lchown(d, Some(0), Some(0))?;
+    }
+    fs::set_permissions(d, fs::Permissions::from_mode(0o700))
 }
 
 const MANIFEST_MAX: usize = 400;

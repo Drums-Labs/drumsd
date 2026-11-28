@@ -6,6 +6,9 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+/// Largest reply drumsd reads from an env's guest server on the general request path.
+pub const MAX_GUEST_REPLY: u64 = 64 << 20;
+
 #[derive(Clone, Debug)]
 pub struct Guest {
     pub addr: SocketAddr,
@@ -91,8 +94,13 @@ impl Guest {
         let mut buf = req.into_bytes();
         buf.extend_from_slice(&payload);
         s.write_all(&buf)?;
+        // The guest server runs inside the env, so its reply is untrusted: cap it (a full-screen PNG and any normal
+        // command output are far below this), or a streaming reply would grow root drumsd's memory without bound.
         let mut raw = vec![];
-        s.read_to_end(&mut raw)?;
+        (&mut s).take(MAX_GUEST_REPLY + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_GUEST_REPLY {
+            return Err(io::Error::other(format!("guest reply to {method} {path} is larger than {} MiB", MAX_GUEST_REPLY >> 20)));
+        }
         parse_response(&raw)
     }
 

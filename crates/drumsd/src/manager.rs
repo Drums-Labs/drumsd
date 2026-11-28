@@ -811,6 +811,7 @@ impl Manager {
         hash_port: Option<u16>,
         captured_from: Option<String>,
     ) -> R<CheckpointRecord> {
+        check_state_id(&id)?;
         if self.ckpts.read().unwrap().contains_key(&id) {
             return Err(ApiError::new(409, format!("checkpoint {id} exists")));
         }
@@ -1045,13 +1046,7 @@ impl Manager {
             if (t.get("config").is_some() || t.get("evaluator").is_some()) && osworld_task_id(t).is_none() {
                 return Err(ApiError::new(400, "task: not an OSWorld task (needs an id of [A-Za-z0-9_-], a config list and an evaluator object)"));
             }
-            if osworld_task_id(t).is_some() && self.cfg.osw.is_none() {
-                return Err(ApiError::new(400, "task: this drumsd has no OSWorld helper configured (osw)"));
-            }
-            if let Some((id, why)) = osworld_task_id(t).and_then(|id| unsupported_reason(&id).map(|w| (id, w))) {
-                return Err(ApiError::new(422, format!("task {id} is unsupported in this execution profile: {why}"))
-                    .with(json!({"code": "task_unsupported", "task_id": id, "reason": why})));
-            }
+            self.check_osworld_task_runs_here(t)?;
             self.check_task_verifiers(t)?;
             self.step_arg_limit(drumsd_core::limits::check_task_steps(t), t["id"].as_str().unwrap_or("-"))?;
         }
@@ -2018,6 +2013,9 @@ impl Manager {
             if !x.is_finite() || x < 0.0 {
                 return Err(ApiError::new(400, "state idle_timeout_s and ttl_s must be >= 0 (0 = no limit)"));
             }
+        }
+        if let Some(c) = &ckpt_id {
+            check_state_id(c)?;
         }
         let state_lease = Lease::resolve(lo.idle_timeout_s, lo.ttl_s, self.cfg.lease.state());
         let slot = self.slot(id)?;
@@ -3055,10 +3053,24 @@ impl Manager {
     }
 
     /// Load an OSWorld task into a ready slot: its setup runs now, and again after every reset of this slot.
+    /// An OSWorld task needs this drumsd's helper, and must not be one the execution profile refuses (agent root).
+    fn check_osworld_task_runs_here(&self, t: &Value) -> R<()> {
+        if osworld_task_id(t).is_some() && self.cfg.osw.is_none() {
+            return Err(ApiError::new(400, "task: this drumsd has no OSWorld helper configured (osw)"));
+        }
+        if let Some((id, why)) = osworld_task_id(t).and_then(|id| unsupported_reason(&id).map(|w| (id, w))) {
+            return Err(ApiError::new(422, format!("task {id} is unsupported in this execution profile: {why}"))
+                .with(json!({"code": "task_unsupported", "task_id": id, "reason": why})));
+        }
+        Ok(())
+    }
+
     pub async fn load_task(self: &Arc<Self>, id: &str, task: Value) -> R<SlotRecord> {
         if osworld_task_id(&task).is_none() {
             return Err(ApiError::new(400, "task: not an OSWorld task (needs an id of [A-Za-z0-9_-], a config list and an evaluator object)"));
         }
+        // the same refusals as create: a task loaded onto a running env must not get past them
+        self.check_osworld_task_runs_here(&task)?;
         self.check_task_verifiers(&task)?;
         self.step_arg_limit(drumsd_core::limits::check_task_steps(&task), id)?;
         let slot = self.slot(id)?;
@@ -3862,6 +3874,15 @@ pub const UNSUPPORTED_AGENT_ROOT: [(&str, &str); 3] = [
         "the agent must change the system time zone (timedatectl): agent root is not available (its setup also needs systemd, which a slot does not run)",
     ),
 ];
+
+/// A saved-state / checkpoint id names a journal record and directories: 1-128 of [A-Za-z0-9_-], checked up front
+/// (the journal refuses anything else, but only after the record is already in memory).
+pub fn check_state_id(id: &str) -> Result<(), ApiError> {
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(ApiError::new(400, format!("state id {id:?}: 1-128 of [A-Za-z0-9_-]")));
+    }
+    Ok(())
+}
 
 pub fn unsupported_reason(task_id: &str) -> Option<&'static str> {
     UNSUPPORTED_AGENT_ROOT.iter().find(|(id, _)| *id == task_id).map(|(_, w)| *w)
