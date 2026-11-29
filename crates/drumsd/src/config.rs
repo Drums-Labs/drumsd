@@ -24,9 +24,6 @@ fn d_daemon_weight() -> u32 {
 fn d_prefork_window() -> f64 {
     0.1
 }
-fn d_fork_window() -> f64 {
-    0.0
-}
 fn d_prefork_age() -> f64 {
     120.0
 }
@@ -117,13 +114,15 @@ pub struct Config {
     /// Quiet window of a prefork's capture; see Manager::prefork.
     #[serde(default = "d_prefork_window")]
     pub prefork_quiesce_window_s: f64,
-    /// Quiet window of a fork's capture when the request names none (default 0: dump as soon as the kernel's process
-    /// events show no task starting or exiting now). A save keeps quiesce.window_s. The dump is still rejected and
-    /// retried if CRIU's seized tree differs from the sample or a dumped process exits right after (the same checks as
-    /// every capture). Measured on v0.2.2 (coldfork-20261128): Chrome fork(8) p50 2.92 s -> 1.94 s, 240/240 children
-    /// valid; busy parents: see the PR. Set it to quiesce.window_s for the previous behaviour.
-    #[serde(default = "d_fork_window")]
-    pub fork_quiesce_window_s: f64,
+    /// Quiet window of a fork's capture when the request names none. Unset (the default): quiesce.window_s, as before.
+    /// 0 dumps as soon as the kernel's process events show no task starting or exiting now. Measured (Chrome parent,
+    /// fork into 8, 15 forks per arm, train-cheaper-20261129 P3): idle parent p50 3.00 s -> 2.03 s, CPU-busy parent
+    /// 3.02 s -> 2.03 s, 120/120 children valid in every arm. A parent that keeps starting short-lived processes (one
+    /// every 0.3 s) is refused at 1.0 (409 not_quiescent after the 30 s timeout) but forked at 0, and every child then
+    /// fails the alive gate (the captured short-lived processes exit): flagged invalid, never used, but the fork's
+    /// work is wasted. Set 0 when your parents do not churn processes.
+    #[serde(default)]
+    pub fork_quiesce_window_s: Option<f64>,
     /// cpu.weight drumsd writes on its own cgroup at start (its gates, capture verbs and dumps run there); 0 = leave it.
     #[serde(default = "d_daemon_weight")]
     pub daemon_cpu_weight: u32,
@@ -552,17 +551,17 @@ mod tests {
         assert_eq!(c.lease.env().idle_timeout_s, Some(1800.0));
         assert_eq!(c.lease.state().idle_timeout_s, Some(1800.0));
         assert_eq!((c.lease.env().ttl_s, c.lease.state().ttl_s), (None, None));
-        assert_eq!(c.fork_quiesce_window_s, 0.0, "a fork dumps as soon as the process events show the tree quiet");
-        assert_eq!(c.quiesce.window_s, 1.0, "a save keeps the full quiet window");
+        assert_eq!(c.fork_quiesce_window_s, None, "a fork waits quiesce.window_s unless the operator opts in");
+        assert_eq!(c.quiesce.window_s, 1.0);
     }
 
     #[test]
-    fn fork_quiet_window_can_be_set_back() {
+    fn fork_quiet_window_can_be_set() {
         let v = serde_json::json!({"state_dir": "/s", "journal_dir": "/j", "lower": "/l", "image_sha256": "x", "py_src": "/p",
             "py_config": "/c", "criu": "/criu", "vcpus": 4, "memory_mib": 4096, "port_base": 25000, "listen": "127.0.0.1:1",
-            "fork_quiesce_window_s": 1.0});
+            "fork_quiesce_window_s": 0.0});
         let c: Config = serde_json::from_value(v).unwrap();
-        assert_eq!(c.fork_quiesce_window_s, 1.0);
+        assert_eq!(c.fork_quiesce_window_s, Some(0.0));
     }
 
     #[test]

@@ -2437,7 +2437,9 @@ impl Manager {
         let parent = self.slot(id)?;
         let mut o = o;
         if o.window_s.is_none() {
-            o.window_s = Some(self.cfg.fork_quiesce_window_s.min(self.cfg.quiesce.window_s));
+            if let Some(w) = self.cfg.fork_quiesce_window_s {
+                o.window_s = Some(w.min(self.cfg.quiesce.window_s));
+            }
         }
         let c = match self.capture_leased(id, None, o, state, delete_state_with_children).await {
             Ok(c) => c,
