@@ -321,6 +321,8 @@ pub struct Manager {
     alloc_cursor: std::sync::atomic::AtomicU32,
     usage_dirty: std::sync::atomic::AtomicBool,
     admit_in_flight: Arc<std::sync::atomic::AtomicU64>,
+    /// State tmpfs MiB admitted operations still running will write (released when their guard drops).
+    admit_in_flight_state: Arc<std::sync::atomic::AtomicU64>,
     admit_counts: StdMutex<BTreeMap<String, u64>>,
     dirty_slots: StdMutex<BTreeSet<String>>,
     source_sha: String,
@@ -567,6 +569,7 @@ impl Manager {
             alloc_cursor: std::sync::atomic::AtomicU32::new(0),
             usage_dirty: std::sync::atomic::AtomicBool::new(false),
             admit_in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            admit_in_flight_state: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             admit_counts: StdMutex::new(BTreeMap::new()),
             dirty_slots: StdMutex::new(BTreeSet::new()),
             source_sha,
@@ -593,14 +596,18 @@ impl Manager {
     pub fn admit(&self, op: &str, need: drumsd_core::admission::Need) -> R<AdmitGuard> {
         use std::sync::atomic::Ordering::SeqCst;
         let c = &self.cfg.admission;
-        let h = self.host_mem();
+        let mut h = self.host_mem();
         let in_flight = self.admit_in_flight.load(SeqCst);
+        let in_flight_state = self.admit_in_flight_state.load(SeqCst);
+        h.state_free_mib = h.state_free_mib.map(|f| f.saturating_sub(in_flight_state));
         match drumsd_core::admission::decide(c, &h, in_flight, need) {
             Ok(()) => {
                 let mib = if c.enabled { need.mib(c) } else { 0 };
+                let state_mib = if c.enabled { need.state_mib(c) } else { 0 };
                 self.admit_in_flight.fetch_add(mib, SeqCst);
+                self.admit_in_flight_state.fetch_add(state_mib, SeqCst);
                 *self.admit_counts.lock().unwrap().entry(format!("admitted:{op}")).or_default() += 1;
-                Ok(AdmitGuard { in_flight: self.admit_in_flight.clone(), mib })
+                Ok(AdmitGuard { in_flight: self.admit_in_flight.clone(), mib, in_flight_state: self.admit_in_flight_state.clone(), state_mib })
             }
             Err(r) => {
                 *self.admit_counts.lock().unwrap().entry(format!("refused:{op}:{}", r.reason)).or_default() += 1;
@@ -608,6 +615,25 @@ impl Manager {
                 Err(ApiError::new(429, format!("overloaded: {op} refused: {}", r.message))
                     .with(json!({"code": "overloaded", "reason": r.reason, "admission": r})))
             }
+        }
+    }
+
+    /// State tmpfs (MiB) one env made from checkpoint `id` copies: the size of its writable layer.
+    pub fn checkpoint_state_mib(&self, id: &str) -> u64 {
+        match self.ckpts.read().unwrap().get(id).map(|c| c.slot) {
+            Some(n) => {
+                let p = slotfs::paths(&self.cfg.state_dir, n);
+                (drumsd_linux::forget::dir_bytes(&p.snap).max(drumsd_linux::forget::dir_bytes(&p.upper))) >> 20
+            }
+            None => 0,
+        }
+    }
+
+    /// State tmpfs (MiB) each child of a fork of env `id` copies: the parent's writable layer now.
+    pub fn env_state_mib(&self, id: &str) -> u64 {
+        match self.slot(id) {
+            Ok(s) => drumsd_linux::forget::dir_bytes(&slotfs::paths(&self.cfg.state_dir, s.view.read().unwrap().num).upper) >> 20,
+            Err(_) => 0,
         }
     }
 
@@ -2539,7 +2565,7 @@ impl Manager {
         let id2 = id.to_string();
         tokio::spawn(async move {
             // admitted like a fork, for as long as it runs
-            let r = match me.admit("fork", drumsd_core::admission::Need { envs: n as u64, captures: 1 }) {
+            let r = match me.admit("fork", drumsd_core::admission::Need { envs: n as u64, captures: 1, env_state_mib: me.env_state_mib(&id2) }) {
                 Ok(g) => {
                     let r = me.branch_leased(&id2, n, o, child, state, delete_state_with_children).await;
                     drop(g);
@@ -3804,11 +3830,14 @@ pub fn retire_slot_dir(state_dir: &Path, num: u32, now_ms: u64, forget: impl FnO
 pub struct AdmitGuard {
     in_flight: Arc<std::sync::atomic::AtomicU64>,
     mib: u64,
+    in_flight_state: Arc<std::sync::atomic::AtomicU64>,
+    state_mib: u64,
 }
 
 impl Drop for AdmitGuard {
     fn drop(&mut self) {
         self.in_flight.fetch_sub(self.mib, std::sync::atomic::Ordering::SeqCst);
+        self.in_flight_state.fetch_sub(self.state_mib, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
