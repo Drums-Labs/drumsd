@@ -5,7 +5,7 @@ S="ssh -i $HOME/.ssh/t3-coord -o UserKnownHostsFile=$HOME/.ssh/t3_known_hosts -o
 echo "$(date -u +%FT%TZ) wait first boot" >> $LOG
 until $S "test -f /var/lib/drums/firstboot.json" 2>/dev/null; do sleep 5; done
 $S "cat /var/lib/drums/firstboot.json; grep real /var/log/drums-prewarm.log" >> $LOG 2>&1
-TF=/etc/drums-pool/hosts/$NAME.token; $S "sudo cat /etc/drums/token" > $TF; chmod 600 $TF
+TF=/etc/drums-pool/hosts/$NAME.token; (umask 077; $S "sudo cat /etc/drums/token" > $TF)
 U=http://$IP:7070; HT=$(cat $TF)
 python3 - "$U" "$HT" >> $LOG 2>&1 <<'PY'
 import json, sys, time, urllib.request
@@ -26,7 +26,7 @@ print(json.dumps({"acceptance": {"state": rec["state"], "verdict": v, "valid": r
 sys.exit(0 if ok else 1)
 PY
 [ $? = 0 ] || { echo "$(date -u +%FT%TZ) REJECTED" >> $LOG; exit 1; }
-PT=$(cat /etc/drums-pool/token)
+PT=$(cat /etc/drums-pool/admin-token)
 curl -s -X POST -H "Authorization: Bearer $PT" -H "Content-Type: application/json" localhost:7080/pool/v1/hosts \
   -d "{\"name\": \"$NAME\", \"url\": \"$U\", \"token_file\": \"$TF\", \"region\": \"${REGION:-us-east-2}\", \"cpus\": $CPUS, \"max_envs\": $(python3 -c "print(round(4.375*$CPUS))")}" >> $LOG
 echo " $(date -u +%FT%TZ) registered" >> $LOG; tail -2 $LOG

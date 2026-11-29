@@ -15,6 +15,8 @@ allow-list entry can never re-open 169.254.169.254 or a private address even if 
 """
 from __future__ import annotations
 
+import ipaddress
+
 # Destinations a desktop must NEVER reach, regardless of policy. 169.254/16 = cloud metadata + link-local; the RFC1918,
 # CGNAT, loopback and benchmark ranges = the host, the VPC, and every sibling tenant.
 NEVER_V4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -70,8 +72,17 @@ def policy_nft_ruleset(policy: dict) -> str:
         for r in allows:
             proto = r.get("proto")
             port = r.get("port")
-            cidr = r["cidr"]
-            cond = f"ip daddr {cidr}"
+            # every value goes into an nft program: parse it, never splice raw text
+            net = ipaddress.ip_network(str(r["cidr"]), strict=False)
+            if net.version != 4:
+                raise ValueError(f"allow rule {r!r}: IPv4 CIDRs only (IPv6 egress is dropped)")
+            if proto not in (None, "tcp", "udp"):
+                raise ValueError(f"allow rule {r!r}: proto must be tcp or udp")
+            if port is not None and not proto:
+                raise ValueError(f"allow rule {r!r}: a port needs a proto (without one the rule would allow every port)")
+            if port is not None and not (isinstance(port, int) and 0 < port < 65536):
+                raise ValueError(f"allow rule {r!r}: port must be an integer 1-65535")
+            cond = f"ip daddr {net}"
             if proto:
                 cond += f" {proto} dport {port}" if port else f" meta l4proto {proto}"
             out.append(f"    {cond} accept")

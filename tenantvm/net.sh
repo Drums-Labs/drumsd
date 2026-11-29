@@ -5,7 +5,10 @@
 #   - nothing to 169.254.0.0/16 (instance metadata, the VPC DNS and time service), fe80::/10 or fd00:ec2::/32;
 #   - nothing to private, shared or loopback ranges (other tenants, the VPC, the host's own services);
 #   - nothing to the host itself (input from a tap: replies to the host's own ssh only);
-#   - no IPv6 at all from a tap.
+#   - no IPv6 at all from a tap;
+#   - no spoofed sources: a packet from a tap must come from an address routed back out of that same tap (strict
+#     reverse-path check, and rp_filter=1 on the tap), so tenant A cannot send as 10.200.B.2 and have the replies
+#     conntrack accepts as B's delivered into B.
 # T4_EGRESS=closed (rules) drops the internet accept too (a tenant with no egress).
 set -euo pipefail
 WAN=${WAN:-$(ip route show default | awk '{print $5; exit}')}
@@ -20,11 +23,13 @@ table inet t4 {
   }
   chain input { type filter hook input priority -10; policy accept;
     iifname "tap-*" meta nfproto ipv6 drop
+    iifname "tap-*" fib saddr . iif oif missing counter drop
     iifname "tap-*" ct state established,related accept
     iifname "tap-*" counter drop
   }
   chain forward { type filter hook forward priority -10; policy accept;
     iifname "tap-*" meta nfproto ipv6 counter drop
+    iifname "tap-*" fib saddr . iif oif missing counter drop
     oifname "tap-*" meta nfproto ipv6 drop
     oifname "tap-*" ct state established,related accept
     oifname "tap-*" counter drop
@@ -47,6 +52,7 @@ case "${1:?up|down|rules}" in
     if [ "$Q" = mq ]; then ip tuntap add "$T" mode tap multi_queue; else ip tuntap add "$T" mode tap; fi
     ip addr flush dev "$T"; ip addr add 10.200.$I.1/30 dev "$T"; ip link set "$T" up
     sysctl -qw net.ipv6.conf.$T.disable_ipv6=1
+    sysctl -qw net.ipv4.conf.$T.rp_filter=1
     rules ;;
   down) ip link del "tap-${2:?name}" 2>/dev/null || true ;;
   rules) rules ;;

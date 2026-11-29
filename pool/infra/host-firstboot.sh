@@ -18,6 +18,9 @@ c["max_concurrent_restores"] = max(4, int(sys.argv[1]) // 4)
 c["host_usd_per_hour"] = float(sys.argv[2])
 json.dump(c, open(p, "w"), indent=1)
 PY
+# A token of this host's own: the image carries none (ami-prep.sh removes it), so one host or one copy of the AMI never
+# opens the API of every other host. The coordinator reads it over ssh (run_scale.py, hotadd.sh).
+(umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > /etc/drums/token)
 systemctl daemon-reload
 systemctl enable -q drums-boot drumsd drums-origin
 systemctl start drums-boot

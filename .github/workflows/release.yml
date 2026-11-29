@@ -43,7 +43,7 @@ jobs:
     outputs:
       name: ${{ steps.make.outputs.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           path: drumsd
@@ -57,7 +57,7 @@ jobs:
           print(f"sdk={s['drums-sdk']['commit']}")
           PY
       # full history: make-release.sh bundles the pinned drums-criu commit and checks both pins exist
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Drums-Labs/drums-criu
           ref: ${{ steps.pins.outputs.criu }}
@@ -65,7 +65,7 @@ jobs:
           path: drums-criu
           persist-credentials: false
           token: ${{ github.event_name == 'push' && secrets.RELEASE_SOURCES_TOKEN || github.token }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Drums-Labs/drums-python-sdk
           ref: ${{ steps.pins.outputs.sdk }}
@@ -90,12 +90,13 @@ jobs:
           sha256sum "$tb" > "$tb.sha256"
           cat "$tb.sha256"
           cp "$GITHUB_WORKSPACE/drumsd/install/verify-release.sh" .
-          bash verify-release.sh "$tb"
+          # not signed yet (the sign job does that): this checks the checksum only
+          bash verify-release.sh --allow-unsigned "$tb"
           # make-release.sh already ran it; again here so the gate is visible in the log right before upload
           python3 "$GITHUB_WORKSPACE/drumsd/install/check-release.py" "$tb"
           echo "name=$tb" >> "$GITHUB_OUTPUT"
           ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
           path: |
@@ -115,11 +116,11 @@ jobs:
       contents: write   # gh release create
       id-token: write   # the OIDC token cosign exchanges for a short-lived Fulcio certificate
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: out
-      - uses: sigstore/cosign-installer@v3.7.0
+      - uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
       - name: sign and verify with the same identity users pin
         working-directory: out
         env:
@@ -143,7 +144,7 @@ jobs:
             echo "Verify before you unpack (docs/install.md):"
             echo
             echo '```'
-            echo "bash verify-release.sh --require-signature $TB"
+            echo "bash verify-release.sh --tag $TAG $TB"
             echo '```'
             echo
             echo "sha256: $(cut -d' ' -f1 "$TB.sha256")"

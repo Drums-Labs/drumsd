@@ -780,6 +780,10 @@ impl OsPools {
             return Err(OsError::new(409, "capture needs ready"));
         }
         let sid = name.unwrap_or_else(|| format!("{}-s{}", id, (now() * 1000.0) as u64));
+        // The id names a directory under work_dir/states and is part of the QEMU migration command.
+        if sid.is_empty() || sid.len() > 64 || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(OsError::new(400, "state id: 1-64 of [A-Za-z0-9_-]"));
+        }
         if self.owns_image(&sid) {
             return Err(OsError::new(409, format!("{sid} exists")));
         }

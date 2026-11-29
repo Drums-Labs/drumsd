@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +25,7 @@ import drums  # noqa: E402  (the SDK as released, unchanged)
 
 POOL_BIN = os.environ.get("DRUMS_POOL_BIN", os.path.join(ROOT, "target", "debug", "drums-pool"))
 HOST_TOKEN = "host-token-0123456789abcdef"
-POOL_TOKEN = "pool-token-0123456789abcdef"
+POOL_TOKEN = "pool-token-0123456789abcdef-0123456789"
 
 
 def free_port():
@@ -310,6 +311,48 @@ class PoolSDK(unittest.TestCase):
         self.c = Cluster(1, 2)
         with self.assertRaises(drums.AuthError):
             drums.connect(self.c.url, "wrong-token-xxxxxxxxxxxx", close_on_exit=False, handle_signals=False)
+
+    def http(self, m, path, token, body=None):
+        req = urllib.request.Request(self.c.url + path, method=m, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"null")
+
+    def test_host_registration_needs_a_separate_admin_token(self):
+        self.c = Cluster(1, 2)
+        spec = {"name": "evil", "url": "http://127.0.0.1:9", "token": "x", "cpus": 1}
+        st, b = self.http("POST", "/pool/v1/hosts", POOL_TOKEN, spec)
+        self.assertEqual(st, 403, b)                      # no admin_token_file: the client token cannot register hosts
+        self.assertEqual(self.http("POST", "/pool/v1/hosts/h0/drain", POOL_TOKEN)[0], 403)
+        self.assertEqual(self.http("GET", "/pool/v1/hosts", POOL_TOKEN)[0], 200)   # reads still work
+
+    def test_admin_token_registers_but_not_arbitrary_token_files(self):
+        adm = "admin-token-0123456789abcdef-0123456789"
+        tf = os.path.join(tempfile.mkdtemp(), "admin")
+        open(tf, "w").write(adm)
+        hd = tempfile.mkdtemp()
+        self.c = Cluster(1, 2, pool_cfg={"admin_token_file": tf, "host_token_dir": hd})
+        self.assertEqual(self.http("POST", "/pool/v1/hosts", POOL_TOKEN, {"name": "x", "url": "http://127.0.0.1:9", "token": "t", "cpus": 1})[0], 401)
+        # a token_file anywhere but <host_token_dir>/<name>.token is refused: the pool would read it and send it to `url`
+        for f in (tf, "/etc/passwd", os.path.join(hd, "other.token"), os.path.join(hd, "..", "x.token")):
+            st, b = self.http("POST", "/pool/v1/hosts", adm, {"name": "x", "url": "http://127.0.0.1:9", "token_file": f, "cpus": 1})
+            self.assertEqual(st, 400, (f, b))
+            self.assertIn("token_file must be", b["error"])
+        open(os.path.join(hd, "x.token"), "w").write(HOST_TOKEN)
+        st, b = self.http("POST", "/pool/v1/hosts", adm, {"name": "x", "url": "http://127.0.0.1:9", "token_file": os.path.join(hd, "x.token"), "cpus": 1})
+        self.assertEqual(st, 200, b)
+
+    def test_only_known_env_ops_are_forwarded(self):
+        self.c = Cluster(1, 2)
+        e = self.c.client().create("osworld-ubuntu", task="task-0001")
+        for op in ("..%2F..%2Fcheckpoints%2Fosworld-ubuntu", "..%2F..%2Fslots", "nope"):
+            st, _ = self.http("DELETE", f"/v1/slots/{e.id}/{op}", POOL_TOKEN)
+            self.assertEqual(st, 404, op)
+        self.assertEqual(self.http("GET", f"/v1/slots/{e.id}/gates", POOL_TOKEN)[0], 200)
+        e.close()
 
 
 if __name__ == "__main__":

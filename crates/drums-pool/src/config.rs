@@ -37,8 +37,12 @@ pub struct Config {
     pub listen: String,
     /// Bearer token clients (the SDK, the gateway) must send; required.
     pub token_file: PathBuf,
-    /// Token for /pool/v1/* (host registration, drain). Defaults to token_file.
+    /// Token for /pool/v1/* (host registration, drain). Without it the client token may only read /pool/v1/* (GET);
+    /// registering or draining hosts needs a separate admin token.
     pub admin_token_file: Option<PathBuf>,
+    /// Where host token files registered through the API must live, named `<host name>.token`. A `token_file` sent to
+    /// POST /pool/v1/hosts outside it is refused, so a caller cannot make the pool read and forward arbitrary files.
+    pub host_token_dir: PathBuf,
     pub hosts: Vec<HostSpec>,
     /// Health poll period and per-poll timeout.
     pub health_interval_s: f64,
@@ -89,6 +93,7 @@ impl Default for Config {
             listen: "127.0.0.1:7080".into(),
             token_file: PathBuf::from("/etc/drums-pool/token"),
             admin_token_file: None,
+            host_token_dir: PathBuf::from("/etc/drums-pool/hosts"),
             hosts: vec![],
             health_interval_s: 2.0,
             health_timeout_s: 3.0,
@@ -132,8 +137,8 @@ impl HostSpec {
 pub fn read_token(p: &PathBuf) -> Result<String, String> {
     let t = std::fs::read_to_string(p).map_err(|e| format!("token file {}: {e}", p.display()))?;
     let t = t.trim().to_string();
-    if t.len() < 16 {
-        return Err(format!("token file {}: token shorter than 16 characters", p.display()));
+    if t.len() < 32 {
+        return Err(format!("token file {}: token shorter than 32 characters", p.display()));
     }
     Ok(t)
 }
