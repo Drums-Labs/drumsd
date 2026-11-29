@@ -1,0 +1,23 @@
+# Publishes pypi/drums-core (a metadata-only package that holds a look-alike name of the Drums packages on PyPI) with
+# PyPI Trusted Publishing (OIDC): no token lives anywhere. Run by hand. PyPI needs a (pending) trusted publisher for
+# project "drums-core": repository Drums-Labs/drumsd, workflow pypi-drums-core.yml, environment pypi.
+name: publish drums-core placeholder
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --quiet "build==1.2.2.post1"
+          python -m build pypi/drums-core --outdir dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

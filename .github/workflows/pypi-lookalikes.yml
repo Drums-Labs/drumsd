@@ -1,8 +1,8 @@
-# Publishes pypi/drums-engine and pypi/drums-core (metadata-only packages that hold look-alike names of the Drums packages
-# on PyPI) with PyPI Trusted Publishing (OIDC): no token lives anywhere. Run by hand. PyPI needs a (pending) trusted
-# publisher for each project, "drums-engine" and "drums-core": repository Drums-Labs/drumsd, workflow
-# pypi-lookalikes.yml, environment pypi.
-name: publish look-alike name placeholders
+# Publishes pypi/drums-engine (a metadata-only package that holds a look-alike name of the Drums packages on PyPI) with
+# PyPI Trusted Publishing (OIDC): no token lives anywhere. Run by hand. PyPI needs a (pending) trusted publisher for
+# project "drums-engine": repository Drums-Labs/drumsd, workflow pypi-lookalikes.yml, environment pypi.
+# drums-core has its own workflow (pypi-drums-core.yml): PyPI takes one pending project per publisher configuration.
+name: publish drums-engine placeholder
 on:
   workflow_dispatch:
 permissions:
@@ -21,5 +21,4 @@ jobs:
       - run: |
           python -m pip install --quiet "build==1.2.2.post1"
           python -m build pypi/drums-engine --outdir dist
-          python -m build pypi/drums-core --outdir dist
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
