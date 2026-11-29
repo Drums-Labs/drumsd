@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "drums-engine"
+version = "0.0.1"
+description = "Held by Drums-Labs so nobody publishes a look-alike. The Drums engine is drumsd; the Python SDK is drums-sdk."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dependencies = []
+classifiers = ["Development Status :: 1 - Planning"]
+
+[project.urls]
+Homepage = "https://github.com/Drums-Labs/drumsd"
+Install = "https://github.com/Drums-Labs/drumsd/blob/main/docs/install.md"
+SDK = "https://pypi.org/project/drums-sdk/"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
