@@ -1175,28 +1175,37 @@ impl Manager {
     }
 
     /// The episode is invalid if the OOM killer took one of its tasks: a failed `no_oom_kill` gate, once per episode.
+    /// Reads of the verdict call this without the slot's operation lock, so the counter is read as this episode's only
+    /// while its tree holds the slot (`oom_judged`), and the gate is added (and counted) once.
     fn check_oom(&self, slot: &Slot) {
-        let (num, episode, has) = {
+        let (num, episode, has, judged) = {
             let v = slot.view.read().unwrap();
-            (v.num, v.episode, v.gates.get(Gate::NoOomKill).is_some())
+            (v.num, v.episode, v.gates.get(Gate::NoOomKill).is_some(), oom_judged(&v.state))
         };
-        if episode == 0 || has {
+        if episode == 0 || has || !judged {
             return;
         }
         let Some(n) = self.episode_oom_kills(num).filter(|n| *n > 0) else { return };
         let r = GateResult::fail(Gate::NoOomKill, 0.0, json!({"oom_kills": n}));
-        self.metrics.inc("drumsd_gate_results_total", &[("gate", "no_oom_kill"), ("status", "fail")], 1.0);
-        self.event(json!({"slot": slot.id, "episode": episode, "oom_kills": n}));
+        let mut applied = false;
         self.put_slot(slot, |rec| {
-            if rec.episode == episode {
+            // the same episode, no restore or destroy begun since the counter was read, and no other reader added it
+            if rec.episode == episode && oom_judged(&rec.state) && rec.gates.get(Gate::NoOomKill).is_none() {
                 rec.gates.push(r.clone());
                 rec.validity = rec.gates.validity(&required_gates());
+                applied = true;
             }
         });
+        if applied {
+            self.metrics.inc("drumsd_gate_results_total", &[("gate", "no_oom_kill"), ("status", "fail")], 1.0);
+            self.event(json!({"slot": slot.id, "episode": episode, "oom_kills": n}));
+        }
     }
 
-    /// Both after-the-fact checks of a running episode: OOM kills and app crashes.
-    fn check_episode(&self, slot: &Slot) {
+    /// Both after-the-fact checks of a running episode: OOM kills and app crashes. Run wherever a client reads the
+    /// verdict (a step, also one whose action failed; `GET /v1/slots/{id}` and its `/gates`; the alive gate's verdict;
+    /// verify; capture) and when the episode ends, so each of them names a kill or crash since the last step.
+    pub fn check_episode(&self, slot: &Slot) {
         self.check_oom(slot);
         self.check_crash(slot);
     }
@@ -1897,8 +1906,9 @@ impl Manager {
         if applied && failed {
             self.account(Some(slot), |l| l.failure("gate:alive_after_resume"));
         }
-        // a crash in the first seconds (the restore itself, the task's setup) shows in the verdict wait_valid() reads
-        self.check_crash(slot);
+        // an OOM kill or a crash in the first seconds (the restore itself, the task's setup) shows in the verdict
+        // wait_valid() reads
+        self.check_episode(slot);
     }
 
     pub async fn step(self: &Arc<Self>, id: &str, action: Value, screenshot: bool) -> R<Value> {
@@ -1920,8 +1930,10 @@ impl Manager {
         .map_err(e500)?;
         let secs = t0.elapsed().as_secs_f64();
         self.account(Some(&slot), |l| l.op("step", secs, out.is_ok()));
-        let out = out.map_err(|e| ApiError::new(502, e.to_string()))?;
+        // also when the action failed (a guest that does not answer under memory pressure): the client's next read of
+        // the verdict then names the kill or crash
         self.check_episode(&slot);
+        let out = out.map_err(|e| ApiError::new(502, e.to_string()))?;
         let cur = slot.view.read().unwrap().clone();
         Ok(json!({"result": out.0, "screenshot_png_b64": out.1.map(|p| b64(&p)), "episode": cur.episode, "validity": cur.validity,
                   "seconds": round3(t0.elapsed().as_secs_f64())}))
@@ -3634,6 +3646,14 @@ pub fn mark_quarantined(r: &mut SlotRecord) -> bool {
     true
 }
 
+/// Whether the slot cgroup's OOM counter can be read as the current episode's. Not while a restore makes the next
+/// episode (creating, resetting: the next tree runs in the same slot cgroup, and its baseline may already be written),
+/// and not once the env is being destroyed or is gone (its number, so its cgroup and slot directory, can belong to a
+/// newer env).
+pub fn oom_judged(state: &SlotState) -> bool {
+    !matches!(state, SlotState::Creating | SlotState::Resetting | SlotState::Destroying | SlotState::Destroyed)
+}
+
 /// Why an episode is not valid, in words: every failed gate (a quarantine names its reason, an OOM kill its count),
 /// every pending gate, and, when no gate explains it, the env's state. Empty for a valid episode.
 pub fn invalid_reasons(r: &SlotRecord) -> Vec<String> {
@@ -4147,6 +4167,18 @@ mod tests {
         let mut n = qrec(SlotState::Ready);
         n.episode = 2;
         assert_eq!(n.validity, Validity::Valid);
+    }
+
+    #[test]
+    fn an_oom_kill_is_read_as_the_episodes_only_while_its_tree_holds_the_slot() {
+        // the episode runs (also while it is saved, after a quarantine or a failed restore): a kill is its own
+        for s in [SlotState::Ready, SlotState::Capturing, SlotState::Quarantined { reason: "client".into() }, SlotState::Down { reason: "x".into() }] {
+            assert!(oom_judged(&s), "{}", s.name());
+        }
+        // a restore in flight (the next episode's tree and baseline), or a destroyed env whose number may be reused
+        for s in [SlotState::Creating, SlotState::Resetting, SlotState::Destroying, SlotState::Destroyed] {
+            assert!(!oom_judged(&s), "{}", s.name());
+        }
     }
 
     #[test]

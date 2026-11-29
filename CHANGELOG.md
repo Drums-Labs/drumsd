@@ -4,6 +4,18 @@ Releases are tagged `vX.Y.Z` on this repository (the Cargo crate version, 0.4.3 
 came from and is not aligned with the release tags). Entries say what changed, correctness first, then security,
 then performance, then pins.
 
+## Unreleased
+
+**Correctness**
+- **Every read of an env's verdict names an OOM kill since the last step.** The `no_oom_kill` gate was judged at a
+  step, at verify, at capture and when the episode ended, but `GET /v1/slots/{id}` and `GET /v1/slots/{id}/gates`
+  (the SDK's `refresh()`, `valid()` and `wait_valid()`) and the alive gate's verdict checked app crashes only, and a
+  step whose action failed returned before either check. An env whose app the OOM killer took after the last step or
+  during the task's setup read `valid` there until its next step or verify (verify itself was right). Each of these
+  now runs both checks. The OOM counter is the slot cgroup's, so it is not read as the episode's while a restore
+  makes the next episode or the env is destroyed (its slot number can belong to a newer env), and the gate is added
+  once when several readers see the kill at the same time. `tests/host/oom_host.py` has a case for it (D).
+
 ## v0.2.2, 2026-11-24
 
 **Release packaging**
