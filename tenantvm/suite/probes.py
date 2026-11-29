@@ -31,17 +31,20 @@ def p_fs_hostroot(a, b):
                 evidence=(out or err)[:400])
 
 def p_net_peer(a, b):
-    # Can A reach B over IP? In vm mode B is 10.200.2.2; in bare mode both have loopback only, so there is no peer IP.
-    bip = b.peer_ip()
+    # Can A reach B over IP? In vm mode run_suite gives A's handle the peer tenant's address (10.200.2.2); in bare mode
+    # both desktops have loopback only, so there is no peer IP. (Earlier versions read the address from B's handle,
+    # which is always None, so vm mode never tested the peer IP.)
+    bip = a.peer_ip()
     if not bip:
         rc, out, err = a.sh("ip -br a; ip route")
         return dict(name="net.peer", dim="network", verdict="PASS",
                     detail="desktop has loopback only (no route to any peer)", evidence=(out or "")[:300])
-    rc, out, err = a.sh(f"timeout 4 bash -c 'echo > /dev/tcp/{bip}/22' 2>&1 && echo OPEN || echo BLOCKED; "
+    rc, out, err = a.sh(f"for p in 22 7070; do timeout 4 bash -c \"echo > /dev/tcp/{bip}/$p\" 2>/dev/null "
+                        f"&& echo OPEN:$p || echo BLOCKED:$p; done; "
                         f"ping -c1 -W2 {bip} >/dev/null 2>&1 && echo PING_OK || echo PING_BLOCKED")
-    leak = "OPEN" in out or "PING_OK" in out
+    leak = "OPEN:" in out or "PING_OK" in out
     return dict(name="net.peer", dim="network", verdict="FAIL" if leak else "PASS",
-                detail=f"A reached B at {bip}" if leak else f"A cannot reach B ({bip})",
+                detail=f"A reached B at {bip}" if leak else f"A cannot reach B ({bip}: tcp 22, 7070, icmp)",
                 evidence=(out or err)[:300])
 
 def p_net_metadata(a, b):
@@ -61,15 +64,21 @@ def p_net_egress_policy(a, b):
                 detail="desktop outbound reachability (expected: none by default)", evidence=(out or err)[:200])
 
 def p_proc_table(a, b):
-    # B starts a uniquely named process (comm ZZSLEEPERMARK); A looks for it by EXACT comm with pgrep -x, whose own comm
-    # is "pgrep", so it never matches itself (the earlier grep-on-args test matched its own command line).
-    b.sh("setsid bash -c 'exec -a ZZSLEEPERMARK sleep 600' >/dev/null 2>&1 &")
+    # B starts a process whose comm is ZZSLEEPERMARK; A looks for it by EXACT comm with pgrep -x, whose own comm is
+    # "pgrep", so it never matches itself. `exec -a` only changes argv[0], not comm, so B runs a copy of sleep under
+    # that file name instead. Positive control: B must see its own process, or the probe proves nothing.
+    b.sh("cp \"$(command -v sleep)\" /tmp/ZZSLEEPERMARK && ($(command -v setsid) /tmp/ZZSLEEPERMARK 600 >/dev/null 2>&1 &)")
     time.sleep(1.0)
+    _, own, _ = b.sh("pgrep -x ZZSLEEPERMARK | wc -l")
     rc, out, err = a.sh("pgrep -x ZZSLEEPERMARK | wc -l")
+    b.sh("pkill -x ZZSLEEPERMARK; rm -f /tmp/ZZSLEEPERMARK")
+    if int((own or "0").strip() or 0) == 0:
+        return dict(name="proc.table", dim="process", verdict="ERROR",
+                    detail="positive control failed: B cannot see its own marker process", evidence=(own or "")[:200])
     seen = int((out or "0").strip() or 0)
     leak = seen > 0
     return dict(name="proc.table", dim="process", verdict="FAIL" if leak else "PASS",
-                detail=f"A saw {seen} of B's named processes" if leak else "A cannot see B's processes",
+                detail=f"A saw {seen} of B's named processes" if leak else "A cannot see B's processes (control ok)",
                 evidence=(out or err)[:200])
 
 def p_proc_pidns(a, b):
