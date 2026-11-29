@@ -2204,6 +2204,10 @@ impl Manager {
             let dumped = dumped.unwrap();
             // 4. adopt (template server, the children's state-hash reference from the parent's desktop now)
             let cid = ckpt_id.clone().unwrap_or_else(|| format!("{}-c{}", id, into));
+            // capacity lineage: an unnamed state (a fork's) holds more envs of its source's template; a named saved
+            // state (a base such as a FreeCAD desktop) is a template of its own
+            let tpl = if ckpt_id.is_some() { cid.clone() } else { self.template_of_slot(id) };
+            self.cap.tpl.lock().unwrap().insert(cid.clone(), tpl);
             //    The parent's state hash is read while the template server loads the images (both after the dump).
             let port = slot.view.read().unwrap().port;
             let c = self.adopt_checkpoint_from(cid.clone(), into, None, Some(port), Some(id.to_string())).await;

@@ -63,6 +63,13 @@ fn statvfs_total_used(p: &std::path::Path) -> Option<(u64, u64)> {
     Some((total, total.saturating_sub(free)))
 }
 
+/// The state store is tmpfs (RAM-backed).
+fn is_tmpfs(p: &std::path::Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0) && st.f_type as i64 == 0x0102_1994
+}
+
 fn read_u64(p: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
@@ -77,14 +84,17 @@ impl Manager {
         &self.cfg.capacity
     }
 
-    /// The template of a checkpoint: an installed image is its own; a saved state is its source env's.
+    /// The template of a checkpoint: an installed image or a named saved state is its own; an unnamed state (a
+    /// fork's, recorded at capture) is its source env's. After a restart the capture-time record is gone: a state with
+    /// delete_with_children (a fork's, keep_state=false) whose source env still exists inherits it; anything else is
+    /// its own template.
     pub fn template_of_ckpt(&self, id: &str) -> String {
         if let Some(t) = self.cap.tpl.lock().unwrap().get(id) {
             return t.clone();
         }
-        let from = self.ckpts.read().unwrap().get(id).and_then(|c| c.captured_from.clone());
-        let t = match from {
-            Some(slot_id) if slot_id != id => self.template_of_slot(&slot_id),
+        let src = self.ckpts.read().unwrap().get(id).and_then(|c| c.delete_with_children.then(|| c.captured_from.clone()).flatten());
+        let t = match src {
+            Some(slot_id) if slot_id != id && self.slots.read().unwrap().contains_key(&slot_id) => self.template_of_slot(&slot_id),
             _ => id.to_string(),
         };
         self.cap.tpl.lock().unwrap().insert(id.to_string(), t.clone());
@@ -113,6 +123,7 @@ impl Manager {
         HostCap {
             cap: Amounts::new(h.mem_total_mib as f64, (st_total >> 20) as f64, host_cpus() * 1000.0 * self.capc().cpu_overcommit),
             used: Amounts::new(h.mem_total_mib.saturating_sub(h.mem_available_mib) as f64, (st_used >> 20) as f64, cpu_used),
+            state_in_memory: is_tmpfs(&self.cfg.state_dir),
         }
     }
 

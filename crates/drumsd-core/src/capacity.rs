@@ -255,6 +255,20 @@ pub struct Tracked {
 pub struct HostCap {
     pub cap: Amounts,
     pub used: Amounts,
+    /// The state store is RAM-backed (tmpfs): every byte of state is also a byte of memory. `used.memory` already
+    /// includes the store's pages (MemAvailable excludes them); state an env will still write must be charged to
+    /// memory as well (the D-P2-5 replay host peaked at 469 of 495 GiB of memory with a full 440 GB store).
+    #[serde(default)]
+    pub state_in_memory: bool,
+}
+
+/// What an amount of new growth costs on this host: on a RAM-backed store, state growth is memory growth too.
+pub fn charged(h: &HostCap, a: &Amounts) -> Amounts {
+    let mut o = *a;
+    if h.state_in_memory {
+        o.memory += a.state;
+    }
+    o
 }
 
 /// Growth promised to the tracked envs: sum of max(0, est(template) - current).
@@ -306,8 +320,8 @@ pub fn decide(c: &CapacityConfig, e: &Estimator, h: &HostCap, reserved: &Amounts
         return Ok(());
     }
     let est = e.est(c, template);
-    let nd = need(c, &est, k, captures);
-    let fr = free(c, h, reserved);
+    let nd = charged(h, &need(c, &est, k, captures));
+    let fr = free(c, h, &charged(h, reserved));
     let mut worst: Option<(f64, Resource)> = None;
     for r in RESOURCES {
         let short = nd.get(r) - fr.get(r);
@@ -353,8 +367,8 @@ pub fn decide(c: &CapacityConfig, e: &Estimator, h: &HostCap, reserved: &Amounts
 
 /// Envs of `template` the host could admit now (creates; a fork also needs its capture).
 pub fn admit_able(c: &CapacityConfig, e: &Estimator, h: &HostCap, reserved: &Amounts, template: &str) -> u64 {
-    let est = e.est(c, template);
-    let fr = free(c, h, reserved);
+    let est = charged(h, &e.est(c, template));
+    let fr = free(c, h, &charged(h, reserved));
     RESOURCES.iter().map(|&r| if est.get(r) <= 0.0 { u64::MAX } else { (fr.get(r) / est.get(r)).floor().max(0.0) as u64 }).min().unwrap_or(0)
 }
 
@@ -362,8 +376,8 @@ pub fn admit_able(c: &CapacityConfig, e: &Estimator, h: &HostCap, reserved: &Amo
 /// the host with the largest value.
 pub fn min_headroom_after(c: &CapacityConfig, e: &Estimator, h: &HostCap, reserved: &Amounts, template: &str, k: u64) -> Option<f64> {
     decide(c, e, h, reserved, template, k, 0).ok()?;
-    let est = e.est(c, template);
-    let fr = free(c, h, reserved);
+    let est = charged(h, &e.est(c, template));
+    let fr = free(c, h, &charged(h, reserved));
     let lim = limit(c, h);
     RESOURCES.iter().map(|&r| (fr.get(r) - k as f64 * est.get(r)) / lim.get(r).max(1.0)).reduce(f64::min)
 }
@@ -375,7 +389,7 @@ mod tests {
     const GIB: f64 = 1024.0;
 
     fn host(mem_gib: f64, state_gib: f64, cores: f64) -> HostCap {
-        HostCap { cap: Amounts::new(mem_gib * GIB, state_gib * GIB, cores * 1000.0), used: Amounts::default() }
+        HostCap { cap: Amounts::new(mem_gib * GIB, state_gib * GIB, cores * 1000.0), used: Amounts::default(), state_in_memory: false }
     }
 
     #[test]
@@ -472,6 +486,24 @@ mod tests {
     }
 
     #[test]
+    fn a_ram_backed_store_charges_state_growth_to_memory() {
+        // 495 GiB RAM, 440 GB tmpfs store: 40 envs of 8 GiB state + 3 GiB RSS fit the store's limit (374 GiB) but
+        // not memory (445 GiB limit): 40 x 11 = 440 GiB of growth
+        let c = CapacityConfig::default();
+        let mut e = Estimator::default();
+        for _ in 0..10 {
+            e.record_end(&c, "cad", Amounts::new(3072.0, 8192.0, 800.0));
+        }
+        let mut h = host(495.0, 440.0, 64.0);
+        h.used.memory = 20.0 * GIB;
+        assert!(decide(&c, &e, &h, &Amounts::default(), "cad", 40, 0).is_ok(), "disk-backed store: memory sees RSS only");
+        h.state_in_memory = true;
+        let r = decide(&c, &e, &h, &Amounts::default(), "cad", 40, 0).unwrap_err();
+        assert_eq!(r.resource, Resource::Memory);
+        assert_eq!(admit_able(&c, &e, &h, &Amounts::default(), "cad"), 38);
+    }
+
+    #[test]
     fn binding_resource_is_the_tightest_and_cpu_counts() {
         let c = CapacityConfig::default();
         let mut e = Estimator::default();
@@ -515,7 +547,11 @@ mod tests {
             let used_state: f64 = live.iter().map(|a| grow(t - a)).sum::<f64>() + captures.iter().map(|(_, m)| m).sum::<f64>();
             peak = peak.max(used_state / GIB);
             e.set_live(&live.iter().map(|a| ("cad".to_string(), Amounts::new(3000.0, grow(t - a), 800.0))).collect::<Vec<_>>());
-            let h = HostCap { cap: Amounts::new(495.0 * GIB, cap_gib * GIB, 64_000.0), used: Amounts::new(live.len() as f64 * 3000.0, used_state, 0.0) };
+            let h = HostCap {
+                cap: Amounts::new(495.0 * GIB, cap_gib * GIB, 64_000.0),
+                used: Amounts::new(live.len() as f64 * 3000.0 + used_state, used_state, 0.0),
+                state_in_memory: true,
+            };
             let tracked: Vec<Tracked> = live.iter().map(|a| Tracked { template: "cad".into(), current: Amounts::new(3000.0, grow(t - a), 800.0) }).collect();
             let mut still = vec![];
             // admissions in this tick are pending reservations for the next decision (drumsd: CapState.pending); the
