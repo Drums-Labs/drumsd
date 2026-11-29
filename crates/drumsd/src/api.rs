@@ -203,6 +203,9 @@ async fn healthz() -> Json<Value> {
 async fn health(State(m): S) -> Json<Value> {
     Json(m.health())
 }
+async fn capacity(State(m): S) -> Json<Value> {
+    Json(m.capacity_view())
+}
 async fn metrics_json(State(m): S) -> Json<Value> {
     Json(m.metrics_summary())
 }
@@ -345,7 +348,8 @@ async fn list_slots(State(m): S, Query(q): Query<SlotsQ>) -> J {
     Ok(Json(if paged { json!({"items": items, "next_after": next}) } else { json!(items) }))
 }
 async fn create(State(m): S, Json(r): Json<CreateReq>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let _admitted = m.admit("create", Need { envs: 1, captures: 0 })?;
+    let _admitted = m.admit("create", Need { envs: 1, captures: 0, env_state_mib: m.checkpoint_state_mib(&r.checkpoint) })?;
+    let _cap = m.admit_capacity("create", &m.template_of_ckpt(&r.checkpoint), 1, 0, m.checkpoint_state_mib(&r.checkpoint))?;
     let rec = m.create_leased(r.checkpoint, r.task, r.setup, LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s }).await?;
     Ok((StatusCode::CREATED, Json(view(&rec))))
 }
@@ -374,7 +378,8 @@ async fn screenshot(State(m): S, Path(id): Path<String>) -> Result<Response, Api
 async fn capture(State(m): S, Path(id): Path<String>, body: Option<Json<CaptureReq>>) -> J {
     let r = body.map(|b| b.0).unwrap_or_default();
     let o = QuiesceOpts { timeout_s: r.quiesce_timeout_s, window_s: r.quiesce_window_s };
-    let _admitted = m.admit("capture", Need { envs: 0, captures: 1 })?;
+    let _admitted = m.admit("capture", Need { envs: 0, captures: 1, env_state_mib: 0 })?;
+    let _cap = m.admit_capacity("capture", &m.template_of_slot(&id), 0, 1, 0)?;
     Ok(Json(json!(m.capture_leased(&id, r.id, o, LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s }, false).await?)))
 }
 async fn branch(State(m): S, Path(id): Path<String>, Json(r): Json<BranchReq>) -> J {
@@ -382,7 +387,8 @@ async fn branch(State(m): S, Path(id): Path<String>, Json(r): Json<BranchReq>) -
         return Ok(Json(v));
     }
     let o = QuiesceOpts { timeout_s: r.quiesce_timeout_s, window_s: r.quiesce_window_s };
-    let _admitted = m.admit("fork", Need { envs: r.n as u64, captures: 1 })?;
+    let _admitted = m.admit("fork", Need { envs: r.n as u64, captures: 1, env_state_mib: m.env_state_mib(&id) })?;
+    let _cap = m.admit_capacity("fork", &m.template_of_slot(&id), r.n as u64, 1, m.env_state_mib(&id))?;
     let child = LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s };
     let state = LeaseOpts { idle_timeout_s: r.state_idle_timeout_s, ttl_s: r.state_ttl_s };
     Ok(Json(m.branch_leased(&id, r.n, o, child, state, r.delete_state_with_children).await?))
@@ -437,6 +443,7 @@ pub fn router(m: Arc<Manager>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/health", get(health))
+        .route("/v1/capacity", get(capacity))
         .route("/v1/metrics", get(metrics_json))
         .route("/v1/metrics/reset", post(metrics_reset))
         .route("/v1/tasks", get(tasks))

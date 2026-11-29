@@ -80,16 +80,28 @@ pub struct HostMem {
     pub state_free_mib: Option<u64>,
 }
 
-/// One request: how many new envs and captures it would start.
+/// One request: how many new envs and captures it would start, and how much state tmpfs each new env will copy.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Need {
     pub envs: u64,
     pub captures: u64,
+    /// State tmpfs one new env takes: the writable layer it copies from its source (a checkpoint's or, for a fork,
+    /// the parent's). 0 = the fixed estimate (ENV_STATE_MIB). A desktop with a large installed app (FreeCAD: 3.1 GB
+    /// upper) needs its real size here, or concurrent forks of it overrun the tmpfs mid-restore.
+    #[serde(default)]
+    pub env_state_mib: u64,
 }
+
+/// The fixed per-env state estimate when the source's size is not known.
+pub const ENV_STATE_MIB: u64 = 256;
 
 impl Need {
     pub fn mib(&self, c: &AdmissionConfig) -> u64 {
         self.envs * c.env_mib + self.captures * c.capture_mib
+    }
+    /// State tmpfs the request takes: its captures plus each new env's copy of its source's writable layer.
+    pub fn state_mib(&self, c: &AdmissionConfig) -> u64 {
+        self.captures * c.capture_mib + self.envs * self.env_state_mib.max(ENV_STATE_MIB)
     }
 }
 
@@ -133,7 +145,9 @@ pub fn decide(c: &AdmissionConfig, h: &HostMem, in_flight_mib: u64, need: Need) 
         ));
     }
     if let Some(free) = h.state_free_mib {
-        let state_need = need.captures * c.capture_mib + need.envs * 256;
+        // `free` is what statvfs reports minus what admitted operations still running will write (the caller
+        // subtracts that), so concurrent admissions cannot each count the same free space
+        let state_need = need.state_mib(c);
         if (free as i64) - (state_need as i64) < c.min_state_free_mib as i64 {
             return Err(refuse("state_space", format!("state tmpfs has {free} MiB free, {state_need} MiB needed, floor {} MiB", c.min_state_free_mib)));
         }
@@ -165,8 +179,8 @@ mod tests {
     #[test]
     fn admits_with_headroom_and_refuses_near_the_floor() {
         let c = AdmissionConfig::default(); // floor 8 % of 496 GiB = ~39.7 GiB
-        assert!(decide(&c, &host(300, 0.0), 0, Need { envs: 4, captures: 1 }).is_ok());
-        let r = decide(&c, &host(42, 0.0), 0, Need { envs: 4, captures: 1 }).unwrap_err();
+        assert!(decide(&c, &host(300, 0.0), 0, Need { envs: 4, captures: 1, env_state_mib: 0 }).is_ok());
+        let r = decide(&c, &host(42, 0.0), 0, Need { envs: 4, captures: 1, env_state_mib: 0 }).unwrap_err();
         assert_eq!(r.reason, "memory");
         assert_eq!(r.need_mib, 4 * 1024 + 2048);
     }
@@ -175,14 +189,14 @@ mod tests {
     fn work_in_flight_counts_against_what_is_available() {
         // 100 GiB available but 70 GiB already promised to running creates/forks: a fork(4) must wait
         let c = AdmissionConfig::default();
-        assert!(decide(&c, &host(100, 0.0), 0, Need { envs: 4, captures: 1 }).is_ok());
-        assert_eq!(decide(&c, &host(100, 0.0), 70 * 1024, Need { envs: 4, captures: 1 }).unwrap_err().reason, "memory");
+        assert!(decide(&c, &host(100, 0.0), 0, Need { envs: 4, captures: 1, env_state_mib: 0 }).is_ok());
+        assert_eq!(decide(&c, &host(100, 0.0), 70 * 1024, Need { envs: 4, captures: 1, env_state_mib: 0 }).unwrap_err().reason, "memory");
     }
 
     #[test]
     fn memory_pressure_refuses_even_with_memory_available() {
         let c = AdmissionConfig::default();
-        assert_eq!(decide(&c, &host(300, 35.0), 0, Need { envs: 1, captures: 0 }).unwrap_err().reason, "memory_pressure");
+        assert_eq!(decide(&c, &host(300, 35.0), 0, Need { envs: 1, captures: 0, env_state_mib: 0 }).unwrap_err().reason, "memory_pressure");
     }
 
     #[test]
@@ -190,7 +204,19 @@ mod tests {
         let c = AdmissionConfig::default();
         let mut h = host(300, 0.0);
         h.state_free_mib = Some(9 * 1024);
-        assert_eq!(decide(&c, &h, 0, Need { envs: 0, captures: 1 }).unwrap_err().reason, "state_space");
+        assert_eq!(decide(&c, &h, 0, Need { envs: 0, captures: 1, env_state_mib: 0 }).unwrap_err().reason, "state_space");
+    }
+
+    #[test]
+    fn a_large_source_layer_is_charged_per_new_env() {
+        // a fork into 7 of a desktop with a 3.1 GB writable layer needs ~7 x 3.1 GB of state tmpfs, not 7 x 256 MiB
+        let c = AdmissionConfig::default();
+        let mut h = host(300, 0.0);
+        h.state_free_mib = Some(20 * 1024);
+        assert!(decide(&c, &h, 0, Need { envs: 7, captures: 1, env_state_mib: 0 }).is_ok());
+        let r = decide(&c, &h, 0, Need { envs: 7, captures: 1, env_state_mib: 3200 }).unwrap_err();
+        assert_eq!(r.reason, "state_space");
+        assert_eq!(Need { envs: 2, captures: 0, env_state_mib: 10 }.state_mib(&c), 2 * ENV_STATE_MIB, "never below the fixed estimate");
     }
 
     #[test]
@@ -198,7 +224,7 @@ mod tests {
         let mut c = AdmissionConfig::default();
         assert!(decide(&c, &host(1, 99.0), 0, Need::default()).is_ok());
         c.enabled = false;
-        assert!(decide(&c, &host(1, 99.0), 0, Need { envs: 64, captures: 1 }).is_ok());
+        assert!(decide(&c, &host(1, 99.0), 0, Need { envs: 64, captures: 1, env_state_mib: 0 }).is_ok());
     }
 
     #[test]

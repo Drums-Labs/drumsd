@@ -16,6 +16,7 @@
 
 pub mod admission;
 pub mod alive;
+pub mod capacity;
 pub mod gates;
 pub mod journal;
 pub mod lease;

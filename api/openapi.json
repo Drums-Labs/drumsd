@@ -1567,6 +1567,89 @@
      }
     }
    }
+  },
+  "/v1/capacity": {
+   "get": {
+    "summary": "Capacity",
+    "description": "Capacity control (docs/design/capacity-control.md): caps, measured use, growth reserved for admitted envs, per-template footprint estimates and how many envs of each template fit now; recent insufficient_capacity refusals.",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "enabled": {
+           "type": "boolean"
+          },
+          "cap": {
+           "$ref": "#/components/schemas/CapacityAmounts"
+          },
+          "used": {
+           "$ref": "#/components/schemas/CapacityAmounts"
+          },
+          "reserved": {
+           "$ref": "#/components/schemas/CapacityAmounts"
+          },
+          "limit": {
+           "$ref": "#/components/schemas/CapacityAmounts"
+          },
+          "free": {
+           "$ref": "#/components/schemas/CapacityAmounts"
+          },
+          "utilization": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "number"
+           }
+          },
+          "templates": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "object",
+            "properties": {
+             "est": {
+              "$ref": "#/components/schemas/CapacityAmounts"
+             },
+             "source": {
+              "type": "string",
+              "enum": [
+               "default",
+               "measured"
+              ]
+             },
+             "ended_envs": {
+              "type": "integer"
+             },
+             "live_envs": {
+              "type": "integer"
+             },
+             "admit_able": {
+              "type": "integer"
+             }
+            }
+           }
+          },
+          "counts": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "integer"
+           }
+          },
+          "recent_refusals": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -2231,6 +2314,21 @@
       ]
      },
      "created_epoch": {
+      "type": "number"
+     }
+    }
+   },
+   "CapacityAmounts": {
+    "type": "object",
+    "description": "memory and state store in MiB, cpu in millicores",
+    "properties": {
+     "memory": {
+      "type": "number"
+     },
+     "state": {
+      "type": "number"
+     },
+     "cpu": {
       "type": "number"
      }
     }

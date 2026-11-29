@@ -5,6 +5,7 @@
 //! See crates/drums-pool/README.md.
 
 mod api;
+mod capacity;
 mod config;
 mod metrics;
 mod pool;

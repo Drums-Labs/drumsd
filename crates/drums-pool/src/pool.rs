@@ -147,6 +147,17 @@ pub struct Pool {
     pub seq: AtomicU64,
     pub started: Instant,
     events: Mutex<Option<std::fs::File>>,
+    /// Creates waiting in the queue, by template (image name).
+    pub queued: Mutex<HashMap<String, u64>>,
+    pub scale: Mutex<crate::capacity::ScaleState>,
+    /// Last scale decisions and capacity refusals (newest last).
+    pub decisions: Mutex<VecDeque<Value>>,
+    /// Placements no host could admit (capacity) since the scaler's last tick.
+    pub unplaced: AtomicU64,
+    /// Sum of hosts' insufficient_capacity refusal counts at the scaler's last tick.
+    pub host_refusals_seen: Mutex<HashMap<String, f64>>,
+    /// Hosts the scaler drained: run scale.down_command once they are removed.
+    pub scaled_down: Mutex<std::collections::HashSet<String>>,
 }
 
 pub type P = Arc<Pool>;
@@ -168,6 +179,8 @@ pub enum Blocked {
     Cpu,
     MemoryPressure,
     Inflight,
+    /// The host's capacity model would not admit the env (insufficient_capacity).
+    Capacity,
 }
 
 impl Blocked {
@@ -180,6 +193,7 @@ impl Blocked {
             Blocked::Cpu => "cpu",
             Blocked::MemoryPressure => "memory_pressure",
             Blocked::Inflight => "inflight",
+            Blocked::Capacity => "capacity",
         }
     }
 }
@@ -252,6 +266,12 @@ impl Pool {
             seq: AtomicU64::new(1),
             started: Instant::now(),
             events: Mutex::new(events),
+            queued: Mutex::new(HashMap::new()),
+            scale: Mutex::new(crate::capacity::ScaleState::default()),
+            decisions: Mutex::new(VecDeque::new()),
+            unplaced: AtomicU64::new(0),
+            host_refusals_seen: Mutex::new(HashMap::new()),
+            scaled_down: Mutex::new(std::collections::HashSet::new()),
         });
         describe(&p.metrics);
         p
@@ -333,6 +353,8 @@ impl Pool {
             },
         );
         drop(hs);
+        // a host the scaler ordered has arrived: it stops counting as booting
+        self.scale.lock().unwrap().joined();
         self.event(json!({"ev": "host_registered", "host": name}));
         Ok(())
     }
@@ -351,7 +373,11 @@ impl Pool {
         let mut best_warm: Option<(f64, String)> = None;
         let mut blocked: HashMap<&'static str, u32> = HashMap::new();
         for (n, h) in hs.iter() {
-            let hr = headroom(&self.cfg, h, now);
+            let hr = headroom(&self.cfg, h, now).and_then(|s| match (image, h.snap.as_ref().and_then(|x| crate::capacity::view(&x.raw))) {
+                // the host's own model: the most min-headroom across resources that still admits one more env
+                (Some(t), Some(cv)) => crate::capacity::score(cv, t, 1, (h.inflight + h.warm_inflight) as u64).map(|c| s.min(c)).ok_or(Blocked::Capacity),
+                _ => Ok(s),
+            });
             let warm_ok = image == Some(self.cfg.warm_image.as_str()) && !h.warm.is_empty() && h.state == HostState::Healthy;
             if warm_ok {
                 // a warm slot is already counted against the host: taking it needs no new headroom
@@ -380,6 +406,9 @@ impl Pool {
             return Some(Placement::Host(n));
         }
         drop(hs);
+        if blocked.contains_key("capacity") {
+            self.unplaced.fetch_add(1, Ordering::SeqCst);
+        }
         for (r, c) in blocked {
             self.metrics.add("pool_place_blocked_total", &[("reason", r)], c as f64);
         }
@@ -893,6 +922,20 @@ impl Pool {
             self.metrics.set("pool_queue_depth", &[], q.len() as f64);
         }
         let image = Some(checkpoint);
+        *self.queued.lock().unwrap().entry(checkpoint.to_string()).or_default() += 1;
+        struct Unqueue<'a>(&'a Mutex<HashMap<String, u64>>, String);
+        impl Drop for Unqueue<'_> {
+            fn drop(&mut self) {
+                let mut q = self.0.lock().unwrap();
+                if let Some(n) = q.get_mut(&self.1) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        q.remove(&self.1);
+                    }
+                }
+            }
+        }
+        let _unq = Unqueue(&self.queued, checkpoint.to_string());
         loop {
             let notified = self.queue.notify.notified();
             tokio::pin!(notified);
@@ -963,6 +1006,16 @@ impl Pool {
                 me.clone().reap().await;
             }
         });
+        if self.cfg.scale.enabled {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_secs(10));
+                loop {
+                    iv.tick().await;
+                    me.scale_tick();
+                }
+            });
+        }
         if self.cfg.warm_per_host > 0 {
             let me = self.clone();
             tokio::spawn(async move {
@@ -989,6 +1042,12 @@ impl Pool {
         drop(hs);
         for n in gone {
             self.event(json!({"ev": "host_removed", "host": n}));
+            if self.scaled_down.lock().unwrap().remove(&n) {
+                if let Some(cmd) = &self.cfg.scale.down_command {
+                    let r = std::process::Command::new("sh").arg("-c").arg(cmd).env("DRUMS_POOL_HOST", &n).spawn();
+                    self.log_decision(json!({"ev": "scale_release", "host": n, "command_started": r.is_ok()}));
+                }
+            }
         }
     }
 
@@ -1196,5 +1255,111 @@ fn describe(m: &Metrics) {
         ("pool_health_poll_seconds", "Health poll round trip per host"),
     ] {
         m.describe(n, h);
+    }
+}
+
+impl Pool {
+    pub fn log_decision(&self, v: Value) {
+        self.event(v.clone());
+        let mut d = self.decisions.lock().unwrap();
+        d.push_back(json!({"at": now_epoch(), "decision": v}));
+        while d.len() > 500 {
+            d.pop_front();
+        }
+    }
+
+    /// Healthy, non-draining hosts' capacity views, with their names and env counts.
+    pub fn capacity_views(&self) -> Vec<(String, Value, u64)> {
+        let hs = self.hosts.lock().unwrap();
+        hs.iter()
+            .filter(|(_, h)| h.state == HostState::Healthy)
+            .filter_map(|(n, h)| h.snap.as_ref().and_then(|s| crate::capacity::view(&s.raw)).map(|v| (n.clone(), v.clone(), h.owned as u64)))
+            .collect()
+    }
+
+    /// One scaler tick: inputs from the hosts' capacity views and the queue, a decision, and its action.
+    pub fn scale_tick(self: &P) {
+        let views = self.capacity_views();
+        let queued: HashMap<String, u64> = self.queued.lock().unwrap().clone();
+        let qt: Vec<String> = queued.keys().cloned().collect();
+        let refs: Vec<&Value> = views.iter().map(|(_, v, _)| v).collect();
+        // insufficient_capacity refusals hosts counted since the last tick
+        let mut host_refusals = 0u64;
+        {
+            let mut seen = self.host_refusals_seen.lock().unwrap();
+            for (n, v, _) in &views {
+                let total: f64 =
+                    v["counts"].as_object().map(|m| m.iter().filter(|(k, _)| k.starts_with("refused:")).filter_map(|(_, x)| x.as_f64()).sum()).unwrap_or(0.0);
+                let prev = seen.insert(n.clone(), total).unwrap_or(total);
+                host_refusals += (total - prev).max(0.0) as u64;
+            }
+        }
+        let t = crate::capacity::Tick {
+            now: now_epoch(),
+            fleet: crate::capacity::fleet(&refs, &qt),
+            queued_envs: queued.values().sum::<u64>() as f64,
+            unplaced_refusals: self.unplaced.swap(0, Ordering::SeqCst) + host_refusals,
+            hosts: views.iter().map(|(n, _, o)| (n.clone(), *o)).collect(),
+        };
+        if t.fleet.hosts == 0 {
+            return;
+        }
+        let (d, inputs) = self.scale.lock().unwrap().tick(&self.cfg.scale, &t);
+        match &d {
+            crate::capacity::Decision::Hold { reason } if reason == "within band" => {}
+            crate::capacity::Decision::Hold { .. } => self.log_decision(json!({"ev": "scale_hold", "decision": d, "inputs": inputs})),
+            crate::capacity::Decision::Up { n, .. } => {
+                let started = self
+                    .cfg
+                    .scale
+                    .up_command
+                    .as_ref()
+                    .map(|cmd| std::process::Command::new("sh").arg("-c").arg(cmd).env("DRUMS_POOL_SCALE_UP_N", n.to_string()).spawn().is_ok());
+                self.log_decision(json!({"ev": "scale_up", "decision": d, "inputs": inputs, "command_started": started}));
+            }
+            crate::capacity::Decision::Down { host, .. } => {
+                if let Some(h) = self.hosts.lock().unwrap().get_mut(host) {
+                    h.state = HostState::Draining;
+                }
+                self.scaled_down.lock().unwrap().insert(host.clone());
+                self.log_decision(json!({"ev": "scale_down", "decision": d, "inputs": inputs}));
+            }
+        }
+    }
+
+    /// GET /v1/capacity (and /pool/v1/capacity): every host's capacity view, fleet totals, scaler state, decisions.
+    pub fn capacity_pool_view(&self) -> Value {
+        let views = self.capacity_views();
+        let queued: HashMap<String, u64> = self.queued.lock().unwrap().clone();
+        let qt: Vec<String> = queued.keys().cloned().collect();
+        let refs: Vec<&Value> = views.iter().map(|(_, v, _)| v).collect();
+        let fl = crate::capacity::fleet(&refs, &qt);
+        let st = self.scale.lock().unwrap().clone();
+        let tick = crate::capacity::Tick { now: now_epoch(), fleet: fl.clone(), queued_envs: queued.values().sum::<u64>() as f64, ..Default::default() };
+        let u = st.projected(&tick);
+        let hosts: serde_json::Map<String, Value> = views
+            .iter()
+            .map(|(n, v, o)| {
+                (
+                    n.clone(),
+                    json!({"owned_envs": o, "cap": v["cap"], "used": v["used"], "reserved": v["reserved"], "free": v["free"],
+                                   "utilization": v["utilization"], "templates": v["templates"], "counts": v["counts"]}),
+                )
+            })
+            .collect();
+        let admit_able: serde_json::Map<String, Value> = {
+            let mut m: HashMap<String, u64> = HashMap::new();
+            for (_, v, _) in &views {
+                if let Some(ts) = v["templates"].as_object() {
+                    for (t, x) in ts {
+                        *m.entry(t.clone()).or_default() += x["admit_able"].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+            m.into_iter().map(|(k, v)| (k, json!(v))).collect()
+        };
+        json!({"hosts": hosts, "fleet": fl, "projected_utilization": {"memory": u[0], "state": u[1], "cpu": u[2]},
+               "admit_able": admit_able, "queued": queued, "scale": {"config": self.cfg.scale, "state": st},
+               "decisions": self.decisions.lock().unwrap().iter().rev().take(50).cloned().collect::<Vec<_>>()})
     }
 }

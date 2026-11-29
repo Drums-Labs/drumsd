@@ -267,6 +267,23 @@ fields, from [`crates/drumsd/src/config.rs`](crates/drumsd/src/config.rs). "Requ
 | `max_memory_psi_some_avg10` | `10.0` | refuse while `/proc/pressure/memory` `some avg10` is above this |
 | `min_state_free_mib` | `8192` | free space the state tmpfs must keep after the admitted work |
 
+`capacity` (admission by measured per-template footprints; a refusal is HTTP 429, code `insufficient_capacity`, with
+the binding `resource` and its shortfall; nothing is started, so a fork is built whole or not at all; see
+[docs/design/capacity-control.md](docs/design/capacity-control.md); state at `GET /v1/capacity`):
+
+| field | default | meaning |
+|---|---|---|
+| `enabled` | `true` | off: only `admission` above applies |
+| `headroom` | `{"memory": 0.10, "state": 0.15, "cpu": 0.10}` | fraction of each resource never promised to envs |
+| `default_est` | `{"memory": 2048, "state": 2048, "cpu": 1000}` | per-env estimate (MiB, MiB, millicores) of a template with too few measured envs (a floor until then) |
+| `window` | `50` | ended envs per template the p95 is taken over |
+| `min_samples` | `10` | ended envs before a template's estimate is its measured p95 |
+| `ewma_alpha` | `0.3` | weight of each new window p95 in the smoothed estimate |
+| `layer_growth_factor` | `2.5` | until measured, a template's state estimate is at least this times the writable layer its envs copy |
+| `capture_state_frac` | `0.5` | a fork's capture, as a fraction of one env's state estimate |
+| `cpu_overcommit` | `2.0` | CPU capacity is host cores x 1000 x this |
+| `sample_interval_s` | `15` | seconds between usage samples of live envs |
+
 `osw`:
 
 | field | default | meaning |

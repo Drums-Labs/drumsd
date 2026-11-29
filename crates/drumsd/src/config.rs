@@ -111,9 +111,18 @@ pub struct Config {
     /// A prefork (POST /v1/slots/:id/prefork) nobody claimed with a fork within this many seconds is discarded.
     #[serde(default = "d_prefork_age")]
     pub prefork_max_age_s: f64,
-    /// Quiet window of a prefork's capture (a fork's is quiesce.window_s); see Manager::prefork.
+    /// Quiet window of a prefork's capture; see Manager::prefork.
     #[serde(default = "d_prefork_window")]
     pub prefork_quiesce_window_s: f64,
+    /// Quiet window of a fork's capture when the request names none. Unset (the default): quiesce.window_s, as before.
+    /// 0 dumps as soon as the kernel's process events show no task starting or exiting now. Measured (Chrome parent,
+    /// fork into 8, 15 forks per arm, train-cheaper-20261129 P3): idle parent p50 3.00 s -> 2.03 s, CPU-busy parent
+    /// 3.02 s -> 2.03 s, 120/120 children valid in every arm. A parent that keeps starting short-lived processes (one
+    /// every 0.3 s) is refused at 1.0 (409 not_quiescent after the 30 s timeout) but forked at 0, and every child then
+    /// fails the alive gate (the captured short-lived processes exit): flagged invalid, never used, but the fork's
+    /// work is wasted. Set 0 when your parents do not churn processes.
+    #[serde(default)]
+    pub fork_quiesce_window_s: Option<f64>,
     /// cpu.weight drumsd writes on its own cgroup at start (its gates, capture verbs and dumps run there); 0 = leave it.
     #[serde(default = "d_daemon_weight")]
     pub daemon_cpu_weight: u32,
@@ -171,6 +180,10 @@ pub struct Config {
     /// Admission control (memory, memory pressure, state tmpfs space) for create, capture and fork.
     #[serde(default)]
     pub admission: drumsd_core::admission::AdmissionConfig,
+    /// Capacity control: admit by measured per-template footprints, counting growth promised to live envs
+    /// (drumsd_core::capacity).
+    #[serde(default)]
+    pub capacity: drumsd_core::capacity::CapacityConfig,
     /// Where records of destroyed envs, deleted states and rejected dumps go (one .tar.zst each). Must be on disk,
     /// not the state tmpfs. Default: `<parent of journal_dir>/forgotten`.
     #[serde(default)]
@@ -542,6 +555,17 @@ mod tests {
         assert_eq!(c.lease.env().idle_timeout_s, Some(1800.0));
         assert_eq!(c.lease.state().idle_timeout_s, Some(1800.0));
         assert_eq!((c.lease.env().ttl_s, c.lease.state().ttl_s), (None, None));
+        assert_eq!(c.fork_quiesce_window_s, None, "a fork waits quiesce.window_s unless the operator opts in");
+        assert_eq!(c.quiesce.window_s, 1.0);
+    }
+
+    #[test]
+    fn fork_quiet_window_can_be_set() {
+        let v = serde_json::json!({"state_dir": "/s", "journal_dir": "/j", "lower": "/l", "image_sha256": "x", "py_src": "/p",
+            "py_config": "/c", "criu": "/criu", "vcpus": 4, "memory_mib": 4096, "port_base": 25000, "listen": "127.0.0.1:1",
+            "fork_quiesce_window_s": 0.0});
+        let c: Config = serde_json::from_value(v).unwrap();
+        assert_eq!(c.fork_quiesce_window_s, Some(0.0));
     }
 
     #[test]
