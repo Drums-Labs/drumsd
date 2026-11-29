@@ -51,9 +51,10 @@ Decisions are made one at a time, so two concurrent requests never count the sam
 
 ## Clients
 
-A 429 means "wait and retry". The SDK raises `Overloaded` for every 429, and the documented client behaviour (back
-off, ask again) applies to forks as well as creates. A client that does not retry forks will fail episodes instead of
-queueing them.
+A 429 means "wait and retry". The Python SDK (0.4.0) already retries every 429 with jittered backoff for up to
+`RetryPolicy.max_wait_s` (60 s by default) before it raises `Overloaded`. That covers forks as well as creates. A
+wait longer than that reaches the caller, which should back off and ask again. The replay driver does this for both
+creates and forks. drumsd does not yet send `Retry-After` with `insufficient_capacity`; that is a follow-up.
 
 ## Pool
 
@@ -90,5 +91,26 @@ queueing them.
 
 ## Validation
 
-See the PR description: a replay of the incident's FreeCAD groups, with their recorded actions, on one r8i.16xlarge
-with a 440 GB state store, capacity control off and on.
+The incident replayed on a real host: one r8i.16xlarge (495 GiB RAM), state tmpfs 440 GB, 8 GiB per env, the same
+release install and FreeCAD 1.1.4 base state as the training host.
+
+* Workload: the training run's steps 3 and 4. That is 12 FreeCAD groups (6 per step, started together, the steps
+  one after the other): a create from the state, 4 recorded turns, a fork into 7, then each env's own recorded
+  turns (2,315 turns in all), a screenshot after every turn, the CAD checker, and close.
+* The actions are the run's: each recorded model response, converted to pyautogui code by OSWorld's own parser.
+  Think time per turn is the run's mean, 2.8 s.
+* 429s on create or fork are waited out and retried by the client.
+
+| drumsd | episodes failed | failed screenshots | fork refusals (insufficient_capacity) | state peak (of 440 GiB) | host memory peak (of 495 GiB) | wall |
+|---|---|---|---|---|---|---|
+| release 0.4.3 (the incident's binary, sha256 828f5120) | **17 / 96** | 17 | – | **440.0** (full) | 468.7 GiB | 361 s |
+| this branch, `capacity.enabled: false` (admission charging the source layer only) | **16 / 96** | 16 | – | **440.0** (full) | 470.1 GiB | 361 s |
+| this branch, capacity on, estimates learned within the run (cold start) | **0 / 96** | 0 | 41 (21 state, 20 memory) | 303.4 | 328.9 GiB | 490 s |
+
+* Every failure in the first two rows is the incident's error: `drumsd HTTP 502: /screenshot did not return a PNG`.
+* With capacity on, nothing failed. 41 fork requests were refused and waited (the SDK retried them, and the driver
+  saw 2 that outlasted the SDK's 60 s). The cost is 129 s more wall time (+36 %) for the 96 episodes, spent queueing.
+* The FreeCAD estimate was measured during the run from 89 ended envs: about 11.7 GiB of state per env at p95,
+  including the restore's working copy, more than the 8 GB first assumed.
+* Raw data (per-episode lines, 5 s state and memory samples, `/v1/capacity` after each arm) is kept with the
+  training program's records (raw/p3-capacity).
