@@ -345,7 +345,7 @@ async fn list_slots(State(m): S, Query(q): Query<SlotsQ>) -> J {
     Ok(Json(if paged { json!({"items": items, "next_after": next}) } else { json!(items) }))
 }
 async fn create(State(m): S, Json(r): Json<CreateReq>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let _admitted = m.admit("create", Need { envs: 1, captures: 0 })?;
+    let _admitted = m.admit("create", Need { envs: 1, captures: 0, env_state_mib: m.checkpoint_state_mib(&r.checkpoint) })?;
     let rec = m.create_leased(r.checkpoint, r.task, r.setup, LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s }).await?;
     Ok((StatusCode::CREATED, Json(view(&rec))))
 }
@@ -374,7 +374,7 @@ async fn screenshot(State(m): S, Path(id): Path<String>) -> Result<Response, Api
 async fn capture(State(m): S, Path(id): Path<String>, body: Option<Json<CaptureReq>>) -> J {
     let r = body.map(|b| b.0).unwrap_or_default();
     let o = QuiesceOpts { timeout_s: r.quiesce_timeout_s, window_s: r.quiesce_window_s };
-    let _admitted = m.admit("capture", Need { envs: 0, captures: 1 })?;
+    let _admitted = m.admit("capture", Need { envs: 0, captures: 1, env_state_mib: 0 })?;
     Ok(Json(json!(m.capture_leased(&id, r.id, o, LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s }, false).await?)))
 }
 async fn branch(State(m): S, Path(id): Path<String>, Json(r): Json<BranchReq>) -> J {
@@ -382,7 +382,7 @@ async fn branch(State(m): S, Path(id): Path<String>, Json(r): Json<BranchReq>) -
         return Ok(Json(v));
     }
     let o = QuiesceOpts { timeout_s: r.quiesce_timeout_s, window_s: r.quiesce_window_s };
-    let _admitted = m.admit("fork", Need { envs: r.n as u64, captures: 1 })?;
+    let _admitted = m.admit("fork", Need { envs: r.n as u64, captures: 1, env_state_mib: m.env_state_mib(&id) })?;
     let child = LeaseOpts { idle_timeout_s: r.idle_timeout_s, ttl_s: r.ttl_s };
     let state = LeaseOpts { idle_timeout_s: r.state_idle_timeout_s, ttl_s: r.state_ttl_s };
     Ok(Json(m.branch_leased(&id, r.n, o, child, state, r.delete_state_with_children).await?))
