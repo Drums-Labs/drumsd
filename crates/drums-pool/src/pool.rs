@@ -1288,7 +1288,8 @@ impl Pool {
         {
             let mut seen = self.host_refusals_seen.lock().unwrap();
             for (n, v, _) in &views {
-                let total: f64 = v["counts"].as_object().map(|m| m.iter().filter(|(k, _)| k.starts_with("refused:")).filter_map(|(_, x)| x.as_f64()).sum()).unwrap_or(0.0);
+                let total: f64 =
+                    v["counts"].as_object().map(|m| m.iter().filter(|(k, _)| k.starts_with("refused:")).filter_map(|(_, x)| x.as_f64()).sum()).unwrap_or(0.0);
                 let prev = seen.insert(n.clone(), total).unwrap_or(total);
                 host_refusals += (total - prev).max(0.0) as u64;
             }
@@ -1308,9 +1309,12 @@ impl Pool {
             crate::capacity::Decision::Hold { reason } if reason == "within band" => {}
             crate::capacity::Decision::Hold { .. } => self.log_decision(json!({"ev": "scale_hold", "decision": d, "inputs": inputs})),
             crate::capacity::Decision::Up { n, .. } => {
-                let started = self.cfg.scale.up_command.as_ref().map(|cmd| {
-                    std::process::Command::new("sh").arg("-c").arg(cmd).env("DRUMS_POOL_SCALE_UP_N", n.to_string()).spawn().is_ok()
-                });
+                let started = self
+                    .cfg
+                    .scale
+                    .up_command
+                    .as_ref()
+                    .map(|cmd| std::process::Command::new("sh").arg("-c").arg(cmd).env("DRUMS_POOL_SCALE_UP_N", n.to_string()).spawn().is_ok());
                 self.log_decision(json!({"ev": "scale_up", "decision": d, "inputs": inputs, "command_started": started}));
             }
             crate::capacity::Decision::Down { host, .. } => {
@@ -1336,8 +1340,11 @@ impl Pool {
         let hosts: serde_json::Map<String, Value> = views
             .iter()
             .map(|(n, v, o)| {
-                (n.clone(), json!({"owned_envs": o, "cap": v["cap"], "used": v["used"], "reserved": v["reserved"], "free": v["free"],
-                                   "utilization": v["utilization"], "templates": v["templates"], "counts": v["counts"]}))
+                (
+                    n.clone(),
+                    json!({"owned_envs": o, "cap": v["cap"], "used": v["used"], "reserved": v["reserved"], "free": v["free"],
+                                   "utilization": v["utilization"], "templates": v["templates"], "counts": v["counts"]}),
+                )
             })
             .collect();
         let admit_able: serde_json::Map<String, Value> = {

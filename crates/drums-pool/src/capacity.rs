@@ -192,7 +192,9 @@ impl ScaleState {
         let bind = RES[u.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0).unwrap_or(0)];
         let growth = self.growth_per_s();
         let lead_add = (0..3)
-            .map(|i| growth * c.boot_lead_s * t.fleet.queued_est[i] / (t.fleet.cap[i] * (1.0 + self.booting.len() as f64 / t.fleet.hosts.max(1) as f64)).max(1.0))
+            .map(|i| {
+                growth * c.boot_lead_s * t.fleet.queued_est[i] / (t.fleet.cap[i] * (1.0 + self.booting.len() as f64 / t.fleet.hosts.max(1) as f64)).max(1.0)
+            })
             .fold(0.0, f64::max);
         let inputs = json!({"utilization": {"memory": u[0], "state": u[1], "cpu": u[2]}, "binding": bind, "queued_envs": t.queued_envs,
                             "queue_growth_per_s": growth, "lead_time_add": lead_add, "hosts": t.fleet.hosts, "booting": self.booting.len(),
@@ -215,20 +217,34 @@ impl ScaleState {
         } else if sustained_up {
             Some(format!("projected {bind} utilization {:.0}% > {:.0}% for {:.0} s", umax * 100.0, c.up_util * 100.0, c.up_sustain_s))
         } else if early {
-            Some(format!("queue growing {growth:.2} env/s: {bind} would reach {:.0}% within the {:.0} s boot lead time", (umax + lead_add) * 100.0, c.boot_lead_s))
+            Some(format!(
+                "queue growing {growth:.2} env/s: {bind} would reach {:.0}% within the {:.0} s boot lead time",
+                (umax + lead_add) * 100.0,
+                c.boot_lead_s
+            ))
         } else {
             None
         };
         if let Some(why) = why_up {
             let total = t.fleet.hosts + self.booting.len() as u32;
             if self.last_up.is_some_and(|l| t.now - l < c.cooldown_s) && !self.booting.is_empty() {
-                return (Decision::Hold { reason: format!("scale-up wanted ({why}) but a host ordered {:.0} s ago is still booting", t.now - self.last_up.unwrap()) }, inputs);
+                return (
+                    Decision::Hold {
+                        reason: format!("scale-up wanted ({why}) but a host ordered {:.0} s ago is still booting", t.now - self.last_up.unwrap()),
+                    },
+                    inputs,
+                );
             }
             if total >= c.max_hosts {
                 return (Decision::Hold { reason: format!("scale-up wanted ({why}) but at max_hosts {}", c.max_hosts) }, inputs);
             }
             if c.budget_usd_per_hour > 0.0 && (total + 1) as f64 * c.host_usd_per_hour > c.budget_usd_per_hour {
-                return (Decision::Hold { reason: format!("scale-up wanted ({why}) but {} hosts would exceed the {:.2} USD/h budget", total + 1, c.budget_usd_per_hour) }, inputs);
+                return (
+                    Decision::Hold {
+                        reason: format!("scale-up wanted ({why}) but {} hosts would exceed the {:.2} USD/h budget", total + 1, c.budget_usd_per_hour),
+                    },
+                    inputs,
+                );
             }
             self.last_up = Some(t.now);
             self.booting.push(t.now);
@@ -237,7 +253,10 @@ impl ScaleState {
         }
         if self.below_since.is_some_and(|s| t.now - s >= c.down_sustain_s) {
             if t.fleet.hosts <= c.min_hosts || !self.booting.is_empty() {
-                return (Decision::Hold { reason: format!("below {:.0}% but at min_hosts {} (or a host is booting)", c.down_util * 100.0, c.min_hosts) }, inputs);
+                return (
+                    Decision::Hold { reason: format!("below {:.0}% but at min_hosts {} (or a host is booting)", c.down_util * 100.0, c.min_hosts) },
+                    inputs,
+                );
             }
             if self.last_down.is_some_and(|l| t.now - l < c.cooldown_s) {
                 return (Decision::Hold { reason: "scale-down cooldown".into() }, inputs);
