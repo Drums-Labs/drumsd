@@ -16,6 +16,17 @@ then performance, then pins.
   makes the next episode or the env is destroyed (its slot number can belong to a newer env), and the gate is added
   once when several readers see the kill at the same time. `tests/host/oom_host.py` has a case for it (D).
 
+**Reliability**
+- **drums-pool: a create whose client gives up no longer jams the queue.** A create that waits for capacity holds a
+  ticket in the pool's queue, and only the ticket at the head may place. The ticket left the queue when the create was
+  placed or hit its deadline, but not when its request was dropped because the client timed out or disconnected while
+  it waited (the wait can last up to `queue_timeout_s`, 900 s by default). Once such a ticket reached the head, no
+  create could be placed again: every one behind it waited out its deadline and got 503, and warm slots stopped
+  refilling, until the pool was restarted. A create dropped after it was placed kept its host's in-flight place the
+  same way, and a host that collected `max_inflight_per_host` (16) of them took no new env until it was declared dead.
+  Both are now given back however the create ends. Two tests in `crates/drums-pool/src/pool.rs` drop a create at each
+  point; both fail without this change.
+
 ## v0.2.2, 2026-11-24
 
 **Release packaging**
