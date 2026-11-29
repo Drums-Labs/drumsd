@@ -81,6 +81,8 @@ pub struct Config {
     pub request_timeout_s: f64,
     /// JSON-lines event log (host transitions, placements refused, failovers, reclaims).
     pub event_log: Option<PathBuf>,
+    /// Autoscaling from the hosts' capacity models (capacity.rs). Off by default.
+    pub scale: crate::capacity::ScaleConfig,
 }
 
 impl Default for Config {
@@ -113,6 +115,7 @@ impl Default for Config {
             create_timeout_s: 900.0,
             request_timeout_s: 300.0,
             event_log: None,
+            scale: crate::capacity::ScaleConfig::default(),
         }
     }
 }

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 
+mod capacity_api;
 mod verifiers_api;
 
 #[derive(Debug)]
@@ -324,6 +325,9 @@ pub struct Manager {
     /// State tmpfs MiB admitted operations still running will write (released when their guard drops).
     admit_in_flight_state: Arc<std::sync::atomic::AtomicU64>,
     admit_counts: StdMutex<BTreeMap<String, u64>>,
+    /// Capacity control (manager/capacity_api.rs): estimates, live samples, pending reservations.
+    pub cap: Arc<capacity_api::CapState>,
+    cap_admit_lock: StdMutex<()>,
     dirty_slots: StdMutex<BTreeSet<String>>,
     source_sha: String,
     pub provenance: Value,
@@ -571,6 +575,8 @@ impl Manager {
             admit_in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             admit_in_flight_state: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             admit_counts: StdMutex::new(BTreeMap::new()),
+            cap: Arc::new(capacity_api::CapState::default()),
+            cap_admit_lock: StdMutex::new(()),
             dirty_slots: StdMutex::new(BTreeSet::new()),
             source_sha,
             provenance,
@@ -2565,7 +2571,11 @@ impl Manager {
         let id2 = id.to_string();
         tokio::spawn(async move {
             // admitted like a fork, for as long as it runs
-            let r = match me.admit("fork", drumsd_core::admission::Need { envs: n as u64, captures: 1, env_state_mib: me.env_state_mib(&id2) }) {
+            let tpl = me.template_of_slot(&id2);
+            let r = match me
+                .admit("fork", drumsd_core::admission::Need { envs: n as u64, captures: 1, env_state_mib: me.env_state_mib(&id2) })
+                .and_then(|g| me.admit_capacity("fork", &tpl, n as u64, 1, me.env_state_mib(&id2)).map(|cg| (g, cg)))
+            {
                 Ok(g) => {
                     let r = me.branch_leased(&id2, n, o, child, state, delete_state_with_children).await;
                     drop(g);
@@ -2796,6 +2806,7 @@ impl Manager {
                 r.last_error = Some(format!("records kept at {}", k.display()));
             }
         });
+        self.capacity_env_ended(&rec.id);
         self.state_released(&rec.checkpoint);
         Ok(rec)
     }
@@ -3484,7 +3495,7 @@ impl Manager {
                "loadavg": std::fs::read_to_string("/proc/loadavg").ok().map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" ")), "host_usd_per_hour": self.cfg.host_usd_per_hour,
                "limits": {"vcpus": self.cfg.vcpus, "memory_mib": self.cfg.memory_mib, "swap_mib": self.cfg.swap_mib, "max_concurrent_restores": self.cfg.max_concurrent_restores},
                "leases": {"defaults": self.cfg.lease, "reaped": *self.lease_reaped.lock().unwrap()},
-               "admission": self.admission_view()})
+               "admission": self.admission_view(), "capacity": self.capacity_view()})
     }
 
     // ------------------------------------------------------------------------------------------------ restart

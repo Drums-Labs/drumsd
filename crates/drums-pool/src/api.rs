@@ -138,6 +138,7 @@ async fn route(p: &P, m: &Method, s: &[&str], query: &str, headers: &HeaderMap, 
         }
         ("GET", ["openapi.json"]) => any_host(p, "GET", "/openapi.json", up).await,
         ("GET", ["v1", "health"]) => jok(health(p)),
+        ("GET", ["v1", "capacity"]) | ("GET", ["pool", "v1", "capacity"]) => jok(p.capacity_pool_view()),
         ("GET", ["v1", "metrics"]) => fanout(p, "GET", "/v1/metrics", up).await,
         ("POST", ["v1", "metrics", "reset"]) => fanout(p, "POST", "/v1/metrics/reset", up).await,
         ("GET", ["v1", "tasks"]) => any_host(p, "GET", &format!("/v1/tasks{query}"), up).await,

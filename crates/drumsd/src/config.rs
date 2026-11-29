@@ -180,6 +180,10 @@ pub struct Config {
     /// Admission control (memory, memory pressure, state tmpfs space) for create, capture and fork.
     #[serde(default)]
     pub admission: drumsd_core::admission::AdmissionConfig,
+    /// Capacity control: admit by measured per-template footprints, counting growth promised to live envs
+    /// (drumsd_core::capacity).
+    #[serde(default)]
+    pub capacity: drumsd_core::capacity::CapacityConfig,
     /// Where records of destroyed envs, deleted states and rejected dumps go (one .tar.zst each). Must be on disk,
     /// not the state tmpfs. Default: `<parent of journal_dir>/forgotten`.
     #[serde(default)]
