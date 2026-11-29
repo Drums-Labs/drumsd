@@ -132,6 +132,50 @@ pub struct Queue {
     pub notify: Notify,
 }
 
+/// A create's place in the queue, given back however its wait ends: placed, timed out, or dropped because the client
+/// timed out or went away. A dropped wait used to leave its ticket behind. Once that ticket reached the head no waiter
+/// could ever place again, so every create behind it waited out its deadline and got 503, and warm slots stopped
+/// refilling, until the pool was restarted.
+struct QueuePlace<'a> {
+    pool: &'a Pool,
+    ticket: u64,
+}
+
+impl Drop for QueuePlace<'_> {
+    fn drop(&mut self) {
+        let mut q = self.pool.queue.tickets.lock().unwrap();
+        q.retain(|t| *t != self.ticket);
+        self.pool.metrics.set("pool_queue_depth", &[], q.len() as f64);
+        drop(q);
+        self.pool.queue.notify.notify_waiters();
+    }
+}
+
+/// A create placed on a host and not answered yet. It holds one of the host's in-flight places (`place`, `place_on`)
+/// until `done`, or until it is dropped because the client left while the host was still working on it. A dropped
+/// create used to keep its place for good, and a host that collected `max_inflight_per_host` of them took no new env
+/// until it was declared dead.
+struct InFlight<'a> {
+    pool: &'a Pool,
+    host: String,
+    finished: bool,
+}
+
+impl InFlight<'_> {
+    fn done(mut self, ok: bool) {
+        self.finished = true;
+        self.pool.placed_done(&self.host, ok);
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.pool.placed_done(&self.host, false);
+        }
+    }
+}
+
 pub struct Pool {
     pub cfg: Config,
     pub token: String,
@@ -798,6 +842,7 @@ impl Pool {
                 Placement::Host(h) => (h, None),
                 Placement::Warm(h, s) => (h, Some(s)),
             };
+            let placed = InFlight { pool: self, host: host.clone(), finished: false };
             let t = Instant::now();
             let res = match &warm {
                 Some(slot) => match &task {
@@ -822,13 +867,13 @@ impl Pool {
                 Ok((s, b, _)) if s < 300 => {
                     let rec: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
                     let slot = rec["id"].as_str().unwrap_or("").to_string();
-                    self.placed_done(&host, true);
+                    placed.done(true);
                     self.metrics.inc("pool_create_total", &[("outcome", "ok"), ("kind", kind), ("host", &host)]);
                     return Ok((host, slot, rec));
                 }
                 Ok((s, b, ct)) if (s == 429 || s == 503) && Instant::now() < deadline => {
                     // the host refused (admission control, restarting): back off that host and place again
-                    self.placed_done(&host, false);
+                    placed.done(false);
                     if let Some(slot) = &warm {
                         self.return_warm(&host, slot);
                     }
@@ -839,7 +884,7 @@ impl Pool {
                 }
                 Ok((s, _, _)) if s == 429 || s == 503 => {
                     // refused until the deadline: that is a queue timeout, not the host's refusal
-                    self.placed_done(&host, false);
+                    placed.done(false);
                     if let Some(slot) = &warm {
                         self.return_warm(&host, slot);
                     }
@@ -850,7 +895,7 @@ impl Pool {
                     // a real answer that is not a success (task setup failed, gate failed...): the client sees it.
                     // For a cold create, drumsd keeps the failed env (down/quarantined) only for 4xx/5xx with a record;
                     // a warm slot whose task setup failed is quarantined: close it.
-                    self.placed_done(&host, false);
+                    placed.done(false);
                     if let Some(slot) = &warm {
                         let _ = self.upstream(&host, reqwest::Method::DELETE, &format!("/v1/slots/{slot}"), None, 60.0).await;
                     }
@@ -858,7 +903,7 @@ impl Pool {
                     return Err(MakeErr::Upstream(s, b, ct));
                 }
                 Err(e) => {
-                    self.placed_done(&host, false);
+                    placed.done(false);
                     self.metrics.inc("pool_create_total", &[("outcome", "unreachable"), ("kind", kind), ("host", &host)]);
                     if attempts < 6 && host_ckpt.is_none() {
                         self.penalize(&host);
@@ -892,6 +937,7 @@ impl Pool {
             }
             self.metrics.set("pool_queue_depth", &[], q.len() as f64);
         }
+        let _place = QueuePlace { pool: self, ticket };
         let image = Some(checkpoint);
         loop {
             let notified = self.queue.notify.notified();
@@ -900,20 +946,10 @@ impl Pool {
             let head = self.queue.tickets.lock().unwrap().front().copied() == Some(ticket);
             if head {
                 if let Some(p) = self.place(image) {
-                    let mut q = self.queue.tickets.lock().unwrap();
-                    q.retain(|t| *t != ticket);
-                    self.metrics.set("pool_queue_depth", &[], q.len() as f64);
-                    drop(q);
-                    self.queue.notify.notify_waiters();
                     return Ok(p);
                 }
             }
             if Instant::now() >= deadline {
-                let mut q = self.queue.tickets.lock().unwrap();
-                q.retain(|t| *t != ticket);
-                self.metrics.set("pool_queue_depth", &[], q.len() as f64);
-                drop(q);
-                self.queue.notify.notify_waiters();
                 self.metrics.inc("pool_queue_timeout_total", &[]);
                 return Err(MakeErr::QueueTimeout);
             }
@@ -1196,5 +1232,97 @@ fn describe(m: &Metrics) {
         ("pool_health_poll_seconds", "Health poll round trip per host"),
     ] {
         m.describe(n, h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> P {
+        Pool::new(Config::default(), "c".repeat(32), "a".repeat(32))
+    }
+
+    /// A host that can take envs, at `url`.
+    fn healthy(p: &Pool, name: &str, url: &str) {
+        let spec = HostSpec {
+            name: name.into(),
+            url: url.into(),
+            token: Some("h".repeat(32)),
+            token_file: None,
+            region: String::new(),
+            cpus: 16,
+            max_envs: 300,
+            reclaim_orphans: false,
+        };
+        p.add_host(spec).unwrap();
+        let mut hs = p.hosts.lock().unwrap();
+        let h = hs.get_mut(name).unwrap();
+        h.state = HostState::Healthy;
+        h.snap = Some(Snap { mem_total_mib: 32768.0, mem_avail_mib: 30000.0, ..Default::default() });
+    }
+
+    fn queued(p: &Pool) -> usize {
+        p.queue.tickets.lock().unwrap().len()
+    }
+
+    fn inflight(p: &Pool, host: &str) -> u32 {
+        p.hosts.lock().unwrap()[host].inflight
+    }
+
+    async fn until(f: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "timed out waiting");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_client_left_while_it_waited_does_not_block_the_queue() {
+        let p = pool();
+        let wait = |secs: f64| {
+            let p = p.clone();
+            tokio::spawn(async move { p.wait_in_queue("osworld-ubuntu", false, Instant::now() + Duration::from_secs_f64(secs)).await })
+        };
+        // no host yet, so both creates wait, the first one at the head
+        let first = wait(60.0);
+        until(|| queued(&p) == 1).await;
+        let second = wait(10.0);
+        until(|| queued(&p) == 2).await;
+        // the first client times out or disconnects, and its request future is dropped
+        first.abort();
+        assert!(matches!(first.await, Err(e) if e.is_cancelled()));
+        assert_eq!(queued(&p), 1, "the dropped create still holds a place in the queue");
+        // once a host can take an env, the create that is now at the head gets it
+        healthy(&p, "h1", "http://127.0.0.1:9");
+        let placed = tokio::time::timeout(Duration::from_secs(5), second).await;
+        assert!(matches!(&placed, Ok(Ok(Ok(Placement::Host(h)))) if h == "h1"), "the create behind the dropped one was never placed");
+        assert_eq!(queued(&p), 0);
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_client_left_while_the_host_worked_gives_back_its_in_flight_place() {
+        // a host that takes the request and never answers, like a slow restore
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let host = tokio::spawn(async move {
+            let mut open = vec![];
+            while let Ok((c, _)) = l.accept().await {
+                open.push(c);
+            }
+        });
+        let p = pool();
+        healthy(&p, "h1", &url);
+        let create = {
+            let p = p.clone();
+            tokio::spawn(async move { p.make_env("osworld-ubuntu", None, None, None, 0.0, 0.0, false, 30.0).await.map(|_| ()) })
+        };
+        until(|| inflight(&p, "h1") == 1).await;
+        // the client goes away while the host is still restoring
+        create.abort();
+        assert!(matches!(create.await, Err(e) if e.is_cancelled()));
+        assert_eq!(inflight(&p, "h1"), 0, "the host still counts the dropped create as in flight");
+        host.abort();
     }
 }
