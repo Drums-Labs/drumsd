@@ -24,6 +24,9 @@ fn d_daemon_weight() -> u32 {
 fn d_prefork_window() -> f64 {
     0.1
 }
+fn d_fork_window() -> f64 {
+    0.0
+}
 fn d_prefork_age() -> f64 {
     120.0
 }
@@ -111,9 +114,16 @@ pub struct Config {
     /// A prefork (POST /v1/slots/:id/prefork) nobody claimed with a fork within this many seconds is discarded.
     #[serde(default = "d_prefork_age")]
     pub prefork_max_age_s: f64,
-    /// Quiet window of a prefork's capture (a fork's is quiesce.window_s); see Manager::prefork.
+    /// Quiet window of a prefork's capture; see Manager::prefork.
     #[serde(default = "d_prefork_window")]
     pub prefork_quiesce_window_s: f64,
+    /// Quiet window of a fork's capture when the request names none (default 0: dump as soon as the kernel's process
+    /// events show no task starting or exiting now). A save keeps quiesce.window_s. The dump is still rejected and
+    /// retried if CRIU's seized tree differs from the sample or a dumped process exits right after (the same checks as
+    /// every capture). Measured on v0.2.2 (coldfork-20261128): Chrome fork(8) p50 2.92 s -> 1.94 s, 240/240 children
+    /// valid; busy parents: see the PR. Set it to quiesce.window_s for the previous behaviour.
+    #[serde(default = "d_fork_window")]
+    pub fork_quiesce_window_s: f64,
     /// cpu.weight drumsd writes on its own cgroup at start (its gates, capture verbs and dumps run there); 0 = leave it.
     #[serde(default = "d_daemon_weight")]
     pub daemon_cpu_weight: u32,
@@ -542,6 +552,17 @@ mod tests {
         assert_eq!(c.lease.env().idle_timeout_s, Some(1800.0));
         assert_eq!(c.lease.state().idle_timeout_s, Some(1800.0));
         assert_eq!((c.lease.env().ttl_s, c.lease.state().ttl_s), (None, None));
+        assert_eq!(c.fork_quiesce_window_s, 0.0, "a fork dumps as soon as the process events show the tree quiet");
+        assert_eq!(c.quiesce.window_s, 1.0, "a save keeps the full quiet window");
+    }
+
+    #[test]
+    fn fork_quiet_window_can_be_set_back() {
+        let v = serde_json::json!({"state_dir": "/s", "journal_dir": "/j", "lower": "/l", "image_sha256": "x", "py_src": "/p",
+            "py_config": "/c", "criu": "/criu", "vcpus": 4, "memory_mib": 4096, "port_base": 25000, "listen": "127.0.0.1:1",
+            "fork_quiesce_window_s": 1.0});
+        let c: Config = serde_json::from_value(v).unwrap();
+        assert_eq!(c.fork_quiesce_window_s, 1.0);
     }
 
     #[test]
