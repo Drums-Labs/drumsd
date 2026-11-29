@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "drumsd"
+version = "0.0.1"
+description = "Holds the drumsd name on PyPI. drumsd itself is a Linux daemon installed from a signed release; the Python SDK is drums-sdk."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dependencies = ["drums-sdk"]
+classifiers = ["Development Status :: 1 - Planning"]
+
+[project.urls]
+Homepage = "https://github.com/Drums-Labs/drumsd"
+Install = "https://github.com/Drums-Labs/drumsd/blob/main/docs/install.md"
+
+[project.scripts]
+drumsd = "drumsd:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/drumsd"]
