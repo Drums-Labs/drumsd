@@ -33,7 +33,7 @@ any other reward; `verify(strict=False)` returns it with `valid=False` and `inva
 | `state_hash` | the Desktop and home listing and file hashes equal the checkpoint's | after ready |
 | `isolation` | pid, mount, net, ipc and uts namespaces differ from the host's and every other env's | after ready |
 | `alive_after_resume` | every restored process is still running 5 s after the env answered (known natural exits excluded) | ready + 5 s |
-| `no_oom_kill` | added only as **failed**, when the OOM killer took a task of the env during the episode | each step, and before verify reads validity |
+| `no_oom_kill` | added only as **failed**, when the OOM killer took a task of the env during the episode | each step (also one whose action failed), `gates()`/`refresh()`, before verify reads validity, at fork/save, at the episode's end |
 | `no_app_crash` | added only as **failed**, when a process of the env died of a crash signal (SIGSEGV, SIGILL, SIGBUS, SIGFPE, SIGABRT, SIGTRAP, SIGSYS) since its restore began, or when drumsd cannot vouch for the episode (below); its detail names what crashed | each step, `gates()`/`refresh()`, before verify reads validity, at fork/save, at the episode's end |
 | `not_quarantined` | added only as **failed**, when the env was quarantined (by you, a failed gate, a failed save, a failed task setup, or a daemon restart during a save); its detail names the reason | when it is quarantined |
 

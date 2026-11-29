@@ -351,13 +351,13 @@ async fn create(State(m): S, Json(r): Json<CreateReq>) -> Result<(StatusCode, Js
 }
 async fn get_slot(State(m): S, Path(id): Path<String>) -> J {
     let s = m.slot(&id)?;
-    m.check_crash(&s); // the verdict a client reads includes any crash since the last step
+    m.check_episode(&s); // the verdict a client reads includes any OOM kill or crash since the last step
     let v = view(&s.view.read().unwrap());
     Ok(Json(v))
 }
 async fn gates(State(m): S, Path(id): Path<String>) -> J {
     let s = m.slot(&id)?;
-    m.check_crash(&s);
+    m.check_episode(&s);
     let v = s.view.read().unwrap();
     Ok(Json(json!({"slot": v.id, "episode": v.episode, "validity": v.validity, "gates": v.gates, "cost": v.cost})))
 }

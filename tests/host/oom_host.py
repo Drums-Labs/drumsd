@@ -5,6 +5,8 @@ host as root against a real installed drumsd:
   B. after the last step, before verify: a background allocation that is OOM-killed while the agent is idle
      (this is how GIMP a746add2 died in runtime-v05: valid=True with score 0.0 before the fix)
   C. control: the same env with no allocation is valid.
+  D. as B, but the verdict is read with gates()/valid() (what wait_valid() and refresh() read) before any verify or
+     step: it names the kill too (before the fix these reads checked app crashes only and said valid)
 
     sudo PYTHONPATH=$(ls /opt/drums/sdk/drums*.whl) python3 tests/host/oom_host.py OUT.json
 """
@@ -41,6 +43,13 @@ e.step({"type": "launch", "command": ["python3", "-c", HOG % 2], "shell": False}
 time.sleep(25)
 R["B_after_last_step"] = reward(e)
 e.close()
+# D. as B, read through gates()/valid() with no verify or step after the kill
+e = c.create(task=c.task(TASK)).wait_valid()
+e.step({"type": "launch", "command": ["python3", "-c", HOG % 2], "shell": False})
+time.sleep(25)
+g = e.gates()["validity"]
+R["D_read_before_verify"] = {"valid": e.valid(timeout=5), "verdict": g.get("verdict"), "bad_gates": g.get("gates", [])}
+e.close()
 # A. during setup: a task whose config launches the hog
 t = dict(c.task(TASK))
 t["config"] = list(t.get("config") or []) + [{"type": "launch", "parameters": {"command": ["python3", "-c", HOG % 0]}}]
@@ -57,7 +66,8 @@ except drums.GateFailed:
     R["A_during_setup"] = {"score": None, "valid": False, "verdict": (r.get("validity") or {}).get("verdict"), "bad_gates": bad,
                            "invalid_at": "wait_valid"}
 e.close()
-R["pass"] = R["C_control"]["valid"] and oom_in(R["B_after_last_step"]) and oom_in(R["A_during_setup"])
+R["pass"] = (R["C_control"]["valid"] and oom_in(R["B_after_last_step"]) and oom_in(R["D_read_before_verify"])
+             and oom_in(R["A_during_setup"]))
 json.dump(R, open(sys.argv[1] if len(sys.argv) > 1 else "/tmp/oom_host.json", "w"), indent=1)
 print(json.dumps(R, indent=1))
 sys.exit(0 if R["pass"] else 1)
