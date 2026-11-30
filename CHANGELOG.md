@@ -15,6 +15,14 @@ then performance, then pins.
   now runs both checks. The OOM counter is the slot cgroup's, so it is not read as the episode's while a restore
   makes the next episode or the env is destroyed (its slot number can belong to a newer env), and the gate is added
   once when several readers see the kill at the same time. `tests/host/oom_host.py` has a case for it (D).
+- **A checker that runs past its deadline is a checker error, even when it catches the timeout.** The deadline
+  (`evaluator.deadline_s`, 90 s by default) raises `CheckerTimeout` inside the checker, and a checker that catches
+  exceptions swallows it: `verifiers/drums_t6.py` reads any exception as an unreadable file and returns 0. So a slow
+  checker came back as a score of 0 with error class `none`, the audit's recheck timed out the same way and agreed,
+  and nothing flagged it. docs/reward-audit.md says a checker over its deadline is "a checker error of class
+  `timeout`, never a score"; `with_deadline` now holds to that by remembering that the alarm fired and raising
+  `CheckerTimeout` after the checker returns, or raises something else, past its deadline. `osw/tests` covers a
+  checker that returns 0, one with a bare `except:` and one that raises another error after catching the timeout.
 
 **Reliability**
 - **drums-pool: a create whose client gives up no longer jams the queue.** A create that waits for capacity holds a

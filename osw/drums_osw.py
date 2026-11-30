@@ -411,20 +411,35 @@ def checker_deadline(ev) -> float:
 
 def with_deadline(seconds, fn):
     """fn() with a wall-clock limit (SIGALRM; this helper is single-threaded). A checker over its limit raises
-    CheckerTimeout: a checker error of class `timeout`, never a score."""
+    CheckerTimeout: a checker error of class `timeout`, never a score.
+
+    The alarm raises inside the checker, and checkers catch broadly (drums_t6 and many OSWorld metrics read any
+    exception as a 0), so a checker can turn the timeout into a score or into another error. Once the alarm has
+    fired, the outcome is CheckerTimeout whatever fn did with it."""
     import signal
     if seconds <= 0 or not hasattr(signal, "SIGALRM"):
         return fn()
+    fired = []
 
     def on_alarm(signum, frame):  # noqa: ARG001
+        fired.append(True)
         raise CheckerTimeout(f"checker exceeded its {seconds:g} s deadline")
     old = signal.signal(signal.SIGALRM, on_alarm)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        return fn()
+        result = fn()
+    except CheckerTimeout:
+        raise
+    except BaseException as e:
+        if fired:
+            raise CheckerTimeout(f"checker exceeded its {seconds:g} s deadline, then raised {type(e).__name__}") from e
+        raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
+    if fired:
+        raise CheckerTimeout(f"checker exceeded its {seconds:g} s deadline and returned a result after catching it")
+    return result
 
 
 def error_class(e) -> str:
