@@ -71,6 +71,27 @@ def slow(ctx):
     import time
     time.sleep(3)
     return 1.0
+def slow_unreadable_is_zero(ctx):
+    import time
+    try:
+        time.sleep(3)
+    except Exception as e:  # how drums_t6 treats a file it cannot read
+        return {"score": 0.0, "info": {"why": f"unreadable: {type(e).__name__}"}}
+    return 1.0
+def slow_bare_except(ctx):
+    import time
+    try:
+        time.sleep(3)
+    except:  # noqa: E722
+        return 0.0
+    return 1.0
+def slow_reraises(ctx):
+    import time
+    try:
+        time.sleep(3)
+    except Exception:
+        raise ValueError("could not parse the workbook")
+    return 1.0
 '''
 
 
@@ -268,6 +289,21 @@ class RewardAudit(LabVerifier):
         r = self.evaluate(lab_task("boom"))
         self.assertEqual((r["audit"]["checker"]["error_class"], r["audit"]["flags"]), ("exception", ["checker_crash"]))
         self.assertEqual(r["audit"]["recheck"], {"ran": False})
+
+    def test_a_checker_that_catches_its_own_timeout_is_still_a_timeout_error(self):
+        # the deadline is raised inside the checker, and checkers catch broadly: drums_t6 and many OSWorld metrics turn
+        # any exception into a 0. That 0 must not come back as a score
+        for fn in ("slow_unreadable_is_zero", "slow_bare_except", "slow_reraises"):
+            t = lab_task(fn)
+            t["evaluator"]["deadline_s"] = 0.5
+            r = self.evaluate(t)
+            self.assertIsNone(r["score"], fn)
+            self.assertIn("CheckerTimeout", r["checker_error"], fn)
+            self.assertEqual((r["audit"]["checker"]["error_class"], r["audit"]["flags"]), ("timeout", ["checker_timeout"]), fn)
+
+    def test_a_checker_inside_its_deadline_keeps_its_score(self):
+        self.assertEqual(osw.with_deadline(5.0, lambda: 0.0), 0.0)
+        self.assertEqual(osw.with_deadline(0, lambda: 1.0), 1.0)
 
     def test_scope_flags_edits_outside_the_allowed_paths(self):
         man = {"/home/user/Documents/a.txt": "aa", "/home/user/Documents/keep.txt": "kk"}
