@@ -24,6 +24,8 @@ A create or reset that fails before the desktop ran leaves the env `down` (`Rest
 | `env.fork(n, keep_state=False)` | `with env.fork(n) as kids:` closes the children | deletes a `keep_state=False` fork's state when its last env closes |
 
 A `kill -9`, a machine crash or a lost network cannot run any client code; the leases are what cleans up after those.
+An operation the client had already sent (a create, reset, save, fork or close) still runs to its end on the host, so
+the env is never left half-done in a state the leases skip.
 
 ## Leases
 

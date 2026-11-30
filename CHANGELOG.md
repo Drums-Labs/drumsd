@@ -34,6 +34,14 @@ then performance, then pins.
   same way, and a host that collected `max_inflight_per_host` (16) of them took no new env until it was declared dead.
   Both are now given back however the create ends. Two tests in `crates/drums-pool/src/pool.rs` drop a create at each
   point; both fail without this change.
+- **A trainer killed mid-reset no longer leaves its env stuck in `resetting`.** hyper drops a handler's future when
+  its HTTP/1 client disconnects, so an operation whose client died (`kill -9`, an OOM-killed or preempted trainer)
+  stopped wherever it was. After the transient state was journaled, the env stayed `creating`, `resetting`,
+  `capturing` or `destroying` until drumsd restarted, and the lease reaper skips transient envs. A dropped reset
+  still finished its restore in the background, so a full desktop kept running that nobody could use or reap. Every
+  request except GET, HEAD and the `quiescent` wait now runs in its own task and finishes without its client; the
+  admission guard and the lease's touch at the end go with it. `docs/lifecycle.md` says so, an API test kills a
+  client mid-request (it fails with the layer removed), and `tests/host/v042_host.py` has a `kill9_mid_reset` case.
 
 ## v0.2.2, 2026-11-24
 
