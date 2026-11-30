@@ -2,7 +2,7 @@
 
 use crate::manager::{view, ApiError, LeaseOpts, Manager, QuiesceOpts};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -102,6 +102,45 @@ mod tests {
         assert!(super::token_eq(b"abc", b"abc"));
         assert!(!super::token_eq(b"abc", b"abd"));
         assert!(!super::token_eq(b"abc", b"abcd"));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_changes_state_runs_to_its_end_after_its_client_leaves() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncWriteExt;
+        // a handler sets its bit when it starts and its bit << 4 when it reaches its end, which is where a reset
+        // journals the env back to ready
+        let seen = Arc::new(AtomicU8::new(0));
+        let slow = |seen: Arc<AtomicU8>, bit: u8| async move {
+            seen.fetch_or(bit, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            seen.fetch_or(bit << 4, Ordering::SeqCst);
+            "ok"
+        };
+        let (plain, kept) = (seen.clone(), seen.clone());
+        let app = axum::Router::new().route("/plain/reset", post(move || slow(plain.clone(), 1))).merge(
+            axum::Router::new().route("/v1/slots/s101/reset", post(move || slow(kept.clone(), 2))).layer(axum::middleware::from_fn(super::run_to_completion)),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        for (path, bit) in [("/plain/reset", 1u8), ("/v1/slots/s101/reset", 2)] {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("POST {path} HTTP/1.1\r\nHost: drumsd\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            let t0 = Instant::now();
+            while seen.load(Ordering::SeqCst) & bit == 0 {
+                assert!(t0.elapsed() < Duration::from_secs(5), "{path} never started");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(c); // the trainer is killed mid-request
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let s = seen.load(Ordering::SeqCst);
+        assert_eq!(s & (1 << 4), 0, "premise: hyper drops a plain handler whose client left (or this test shows nothing)");
+        assert_eq!(s & (2 << 4), 2 << 4, "a request that changes state must reach its end without its client");
     }
 }
 
@@ -231,6 +270,22 @@ pub fn token_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A request that changes something runs to its end even when its client goes away. hyper drops a handler's future
+/// when its HTTP/1 connection closes, and an operation dropped after it journaled a transient state (creating,
+/// resetting, capturing, destroying) left the env in that state until drumsd restarted: the lease reaper skips
+/// transient envs, so a trainer killed mid-reset left a running desktop nobody could use or reap. Such a request now
+/// runs in its own task, and the connection only waits for it. GET and HEAD change nothing, and a `quiescent` wait
+/// only reports: those are still dropped with their client, so a wait nobody reads does not hold the env's lock.
+async fn run_to_completion(req: Request, next: Next) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD) || req.uri().path().ends_with("/quiescent") {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(e) => ApiError::new(500, format!("request task failed: {e}")).into_response(),
+    }
 }
 
 async fn auth(State(m): S, req: Request, next: Next) -> Response {
@@ -468,5 +523,7 @@ pub fn router(m: Arc<Manager>) -> Router {
         .route("/provision/:token/setup/execute", post(provision_step))
         .route("/provision/:token/verifier", post(sandbox_verify))
         .layer(middleware::from_fn_with_state(m.clone(), auth))
+        // outermost: auth and its lease touches run with the operation, also after the client is gone
+        .layer(middleware::from_fn(run_to_completion))
         .with_state(m)
 }
