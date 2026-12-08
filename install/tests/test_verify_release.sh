@@ -7,9 +7,21 @@ ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; fail=1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 mkdir -p "$T/bin" "$T/rel"
+# The fake behaves like the cosign release FAKE_COSIGN_VERSION (default v3.1.5) on a bundle that release.yml's cosign 3
+# wrote: 2.4 and later list --new-bundle-format in verify-blob's help (cosign 3 hides it, deprecated), and a 2.x that is
+# not given it reads the bundle in the old format and fails the way the real one does.
 cat > "$T/bin/cosign" <<'FAKE'
 #!/usr/bin/env bash
+ver="${FAKE_COSIGN_VERSION:-v3.1.5}"
+[ "$1" != version ] || { echo "GitVersion:    $ver"; exit 0; }
+if [ "$1 ${2:-}" = "verify-blob --help" ]; then
+  echo "      --bundle string    path to bundle FILE"
+  case "$ver" in v2.[4-9]*) echo "      --new-bundle-format    expect the signature/attestation to be packaged in a Sigstore bundle";; esac
+  exit 0
+fi
 printf '%s\n' "$@" > "$FAKE_ARGS"
+case "$ver" in v2.*) printf '%s\n' "$@" | grep -qx -- --new-bundle-format || {
+  echo "Error: bundle does not contain cert for verification, please provide public key" >&2; exit 1; };; esac
 [ "${FAKE_COSIGN_FAIL:-0}" = 0 ] || { echo "error: none of the expected identities matched" >&2; exit 1; }
 echo "Verified OK"
 FAKE
@@ -42,6 +54,9 @@ for evil in "https://github.com/Drums-Labs/drumsd/.github/workflows/ci.yml@refs/
             "https://github.com/someone/drumsd/.github/workflows/release.yml@refs/tags/v0.3.0" \
             "https://github.com/Drums-Labs/drumsdx/.github/workflows/release.yml@refs/tags/v0.3.0"; do
   [[ "$evil" =~ $re ]] && bad "identity accepts $evil" || ok "the identity refuses ${evil#https://github.com/}"; done
+grep -qx -- '--new-bundle-format' "$T/args" && bad "cosign 3 was given the deprecated --new-bundle-format" || ok "cosign 3 reads the bundle without --new-bundle-format"
+rc=$(PATH="$T/bin:$PATH" FAKE_COSIGN_VERSION=v2.4.1 run bash "$V" --require-signature "$TB"); [ "$rc" = 0 ] && grep -q 'signature ok' "$T/out" && grep -qx -- '--new-bundle-format' "$T/args" && ok "cosign 2.4 verifies cosign 3's bundle with --new-bundle-format" || bad "cosign 2.4: rc=$rc $(cat "$T/out")"
+rc=$(PATH="$T/bin:$PATH" FAKE_COSIGN_VERSION=v2.2.4 run bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'cosign v2.2.4 cannot read the Sigstore bundle' "$T/out" && ok "a cosign older than 2.4 refuses and says to install cosign 3" || bad "cosign 2.2: rc=$rc $(cat "$T/out")"
 rc=$(PATH="$T/bin:$PATH" FAKE_COSIGN_FAIL=1 run bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'signature does not verify' "$T/out" && grep -q 'expected identities' "$T/out" && ok "a signature that does not verify refuses (and shows cosign's reason)" || bad "bad sig: rc=$rc"
 echo "tampered" >> "$TB"
 rc=$(PATH="$T/bin:$PATH" run bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'sha256 mismatch' "$T/out" && ok "a tampered tarball refuses before cosign runs" || bad "tampered: rc=$rc"

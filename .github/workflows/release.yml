@@ -119,7 +119,10 @@ jobs:
         with:
           name: release
           path: out
-      - uses: sigstore/cosign-installer@v3.7.0
+      # cosign-installer 4 installs cosign 3, which writes the protobuf Sigstore bundle (cosign 2 is end of life).
+      # install/verify-release.sh reads that bundle with cosign 3, or 2.4+ given --new-bundle-format; docs/install.md
+      # says which cosign a user needs.
+      - uses: sigstore/cosign-installer@v4.1.4
       - name: sign and verify with the same identity users pin
         working-directory: out
         env:
