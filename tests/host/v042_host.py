@@ -1,6 +1,6 @@
 """0.4.2 acceptance on an installed host (run as root, against the real drumsd): every fix the outside user needed.
 
-    sudo PYTHONPATH=$(ls /opt/drums/sdk/drums*.whl) python3 tests/host/v042_host.py OUT.json [--only validity,gone,lease,fork_state,state_lease,kill9,template_logs]
+    sudo PYTHONPATH=$(ls /opt/drums/sdk/drums*.whl) python3 tests/host/v042_host.py OUT.json [--only validity,gone,lease,fork_state,state_lease,kill9,kill9_mid_reset,template_logs]
 
   validity       a quarantined env is invalid everywhere: verify(strict=False) valid=False with verdict "invalid" and the
                  failed gate not_quarantined; strict verify raises InvalidEpisode naming the quarantine; the checker
@@ -12,6 +12,8 @@
   fork_state     fork() returns the saved state; keep_state=False deletes it when the last child closes
   state_lease    a saved state's idle timeout deletes it
   kill9          a trainer killed with SIGKILL leaves envs and states that its leases reap
+  kill9_mid_reset a trainer killed with SIGKILL while a reset is in flight: the reset still finishes (the env is not
+                 left resetting), and the env's lease reaps it
   template_logs  no template-server log is left in the state dir after forks and deletes
 """
 import argparse
@@ -243,6 +245,32 @@ def t_kill9():
     check("kill9", ss is not None, case="states deleted (children_closed at once, the kept one 30 s idle later)", seconds_after_kill=ts)
 
 
+def t_kill9_mid_reset():
+    # resets back to back, so the kill lands while one is in flight (each takes ~0.5-3 s, the loop between is ~0)
+    code = textwrap.dedent(f"""
+        import json
+        import drums
+        c = drums.connect({URL!r}, {TOKEN!r})
+        e = c.create(idle_timeout=30)
+        print(json.dumps({{"env": e.id}}), flush=True)
+        while True:
+            e.reset()
+    """)
+    pr = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    env = json.loads(pr.stdout.readline())["env"]
+    time.sleep(8)
+    pr.send_signal(signal.SIGKILL)
+    pr.wait()
+    t_kill = time.time()
+    states = []
+    left = wait_until(lambda: states.append(raw("GET", f"/v1/slots/{env}")[1].get("state")) or states[-1] not in ("creating", "resetting"), 120, 0.5)
+    check("kill9_mid_reset", left is not None, case="the reset in flight at the kill finished: the env is not left resetting",
+          states_seen=sorted(set(states)), seconds_after_kill=left)
+    reap_every = c.health()["leases"]["defaults"]["reap_interval_s"]
+    gone = wait_until(lambda: env not in live_ids(), 30 + reap_every + 30, 1)
+    check("kill9_mid_reset", gone is not None, case="its lease reaps it (idle 30 s)", seconds_after_kill=round(time.time() - t_kill, 1))
+
+
 def t_template_logs():
     loose = [n for n in os.listdir(STATE_DIR) if n.startswith("template-server-")]
     check("template_logs", loose == [], case="no template-server log in the state dir", loose=loose[:10], n=len(loose))
@@ -254,7 +282,7 @@ def t_template_logs():
 
 
 TESTS = {"validity": t_validity, "gone": t_gone, "lease": t_lease, "fork_state": t_fork_state, "state_lease": t_state_lease,
-         "kill9": t_kill9, "template_logs": t_template_logs}
+         "kill9": t_kill9, "kill9_mid_reset": t_kill9_mid_reset, "template_logs": t_template_logs}
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
