@@ -36,6 +36,15 @@ then performance, then pins.
   second (DNS rebinding) through. A refused URL fails the setup at once and is not retried. `osw/tests/test_osw_fetch.py`
   covers `file:`, loopback, a rebinding name, a name with one private address, redirects and the address ranges.
 
+- **Releases are signed with cosign 3, and `verify-release.sh` reads its bundle with cosign 3 or 2.4+.** The release
+  workflow moves from `sigstore/cosign-installer` 3.7.0 (cosign 2.4.1, the last cosign 2 line) to 4.1.4 (cosign
+  3.1.5). cosign 3 writes the protobuf Sigstore bundle, and cosign 2 reads a bundle in the old format unless given
+  `--new-bundle-format`, so the cosign 2.x that `docs/install.md` asked for failed on it ("bundle does not contain cert
+  for verification") and `verify-release.sh --require-signature` refused a good release. The script now passes
+  `--new-bundle-format` to cosign 2.4 and later, uses cosign 3's default, and refuses a cosign older than 2.4 with the
+  reason. Checked with the real cosign 2.2.4, 2.4.1 and 3.1.5 against a bundle cosign 3 wrote; `docs/install.md` now
+  asks for cosign 3 (or 2.4+).
+
 **Reliability**
 - **drums-pool: a create whose client gives up no longer jams the queue.** A create that waits for capacity holds a
   ticket in the pool's queue, and only the ticket at the head may place. The ticket left the queue when the create was

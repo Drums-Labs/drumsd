@@ -21,7 +21,8 @@ A release is one tarball, `drums-release-<commit>.tar.gz`, from the
 Download four files from the same release: the tarball, its `.sha256`, its `.sigstore.json` (the signature) and
 `verify-release.sh`. Check them before you unpack anything. The signature is Sigstore keyless: it proves the tarball was
 built by this repository's `.github/workflows/release.yml` on a `v*` tag, with no key for anyone to lose. It needs
-[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x.
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3, or 2.4 or later: releases are signed with
+cosign 3, whose bundle format an older cosign cannot read (`verify-release.sh` refuses it and says so).
 
 ```bash
 V=vX.Y.Z   # the release you want
@@ -50,6 +51,8 @@ cosign verify-blob --bundle drums-release-*.tar.gz.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/Drums-Labs/drumsd/\.github/workflows/release\.yml@refs/tags/v[0-9][^/]*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com drums-release-*.tar.gz
 ```
+
+That is cosign 3. With cosign 2.4 to 2.x, add `--new-bundle-format`.
 
 Then install:
 

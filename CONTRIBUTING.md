@@ -109,8 +109,8 @@ A release is a self-contained tarball that `install.sh` installs on a fresh host
 6. Tag the drumsd commit (`vX.Y.Z`) and tag the pinned drums-criu and SDK commits with the same version. Pushing the
    drumsd tag runs `.github/workflows/release.yml`: it builds the tarball again with `make-release.sh` on a GitHub
    runner from the pinned commits, writes `drums-release-<commit12>.tar.gz.sha256`, signs the tarball with Sigstore
-   keyless (`cosign sign-blob --bundle`, the job's GitHub OIDC identity; no signing key exists), checks the signature
-   with `install/verify-release.sh --require-signature`, and creates a **draft** release with the tarball, the
+   keyless (cosign 3, `cosign sign-blob --bundle`, the job's GitHub OIDC identity; no signing key exists), checks the
+   signature with `install/verify-release.sh --require-signature`, and creates a **draft** release with the tarball, the
    `.sha256`, the `.sigstore.json` and `verify-release.sh`. The signature is a public Rekor entry naming the repository,
    the workflow and the tag.
 
