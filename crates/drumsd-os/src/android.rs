@@ -92,6 +92,10 @@ pub struct AndroidCfg {
     /// Run desktop shell commands as root via `su 0` (default true).
     #[serde(default = "d_true")]
     pub su: bool,
+    /// Accept the `shell` step action (default false). It runs any command as root in the device, and a redroid
+    /// container is privileged, so it is host root: turn it on only for trusted harness runs (oracle shell steps).
+    #[serde(default)]
+    pub agent_shell: bool,
     /// Where per-desktop state lives (redroid overlays, emulator logs).
     pub work_dir: PathBuf,
 }
@@ -455,7 +459,7 @@ impl AndroidDesk {
             "navigate_back" => "input keyevent 4".into(),
             "key" => format!(
                 "input keyevent {}",
-                a.get("key").and_then(|v| v.as_str().map(String::from).or(v.as_i64().map(|i| i.to_string()))).ok_or("key missing")?
+                sh_quote(&a.get("key").and_then(|v| v.as_str().map(String::from).or(v.as_i64().map(|i| i.to_string()))).ok_or("key missing")?)
             ),
             "open_app" => {
                 let p = a.get("app_name").or_else(|| a.get("package")).and_then(|v| v.as_str()).ok_or("app_name missing")?;
@@ -471,6 +475,9 @@ impl AndroidDesk {
                 return Ok(json!({"status": "ok", "slept_s": s}));
             }
             "status" | "answer" => return Ok(json!({"status": "ok", "noop": true})),
+            "shell" if !self.cfg.agent_shell => {
+                return Err("the shell action is off for this pool (android.agent_shell); it would run as root in a privileged container".into())
+            }
             "shell" => a.get("command").and_then(|v| v.as_str()).ok_or("command missing")?.to_string(),
             k => return Err(format!("unknown android action {k}")),
         };

@@ -26,11 +26,13 @@ rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'sha256 mismatch' "
 echo "not a hash" > "$TB.sha256"
 rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 1 ] && ok "a malformed .sha256 refuses" || bad "malformed: rc=$rc"
 echo "$(sha256 "$TB")  $(basename "$TB")" > "$TB.sha256"
-rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 0 ] && grep -q 'sha256 ok' "$T/out" && grep -q 'WARNING: no .*sigstore.json' "$T/out" && ok "a matching checksum without a bundle passes with a warning" || bad "sha only: rc=$rc"
+rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'sha256 ok' "$T/out" && grep -q 'allow-unsigned' "$T/out" && ok "by default a matching checksum without a bundle refuses" || bad "default, no bundle: rc=$rc"
+rc=$(run nocosign bash "$V" --allow-unsigned "$TB"); [ "$rc" = 0 ] && grep -q 'WARNING: no .*sigstore.json' "$T/out" && ok "--allow-unsigned passes a checksum without a bundle, with a warning" || bad "allow-unsigned, no bundle: rc=$rc"
 rc=$(run nocosign bash "$V" --require-signature "$TB"); [ "$rc" = 1 ] && ok "--require-signature refuses without a bundle" || bad "require, no bundle: rc=$rc"
 echo '{}' > "$TB.sigstore.json"
 rc=$(run nocosign bash "$V" --require-signature "$TB"); [ "$rc" = 1 ] && grep -q 'cosign is not installed' "$T/out" && ok "--require-signature refuses without cosign" || bad "require, no cosign: rc=$rc"
-rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 0 ] && grep -q 'WARNING: cosign is not installed' "$T/out" && ok "a bundle without cosign passes with a warning" || bad "bundle, no cosign: rc=$rc"
+rc=$(run nocosign bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'cosign is not installed' "$T/out" && ok "by default a bundle without cosign refuses" || bad "bundle, no cosign: rc=$rc"
+rc=$(run nocosign bash "$V" --allow-unsigned "$TB"); [ "$rc" = 0 ] && grep -q 'WARNING: cosign is not installed' "$T/out" && ok "--allow-unsigned passes a bundle without cosign, with a warning" || bad "allow-unsigned, no cosign: rc=$rc"
 rc=$(PATH="$T/bin:$PATH" run bash "$V" --require-signature "$TB"); [ "$rc" = 0 ] && grep -q 'signature ok' "$T/out" && ok "a verifying signature passes" || bad "good sig: rc=$rc $(cat "$T/out")"
 grep -qx 'verify-blob' "$T/args" && grep -qx -- '--bundle' "$T/args" && grep -qx "$TB.sigstore.json" "$T/args" && ok "cosign verify-blob gets the bundle" || bad "args: $(cat "$T/args")"
 grep -qx 'https://token.actions.githubusercontent.com' "$T/args" && ok "the OIDC issuer is pinned to GitHub Actions" || bad "issuer"
@@ -46,6 +48,12 @@ rc=$(PATH="$T/bin:$PATH" FAKE_COSIGN_FAIL=1 run bash "$V" "$TB"); [ "$rc" = 1 ] 
 echo "tampered" >> "$TB"
 rc=$(PATH="$T/bin:$PATH" run bash "$V" "$TB"); [ "$rc" = 1 ] && grep -q 'sha256 mismatch' "$T/out" && ok "a tampered tarball refuses before cosign runs" || bad "tampered: rc=$rc"
 rc=$(run bash "$V"); [ "$rc" = 2 ] && ok "no argument is a usage error" || bad "usage rc=$rc"
+cp "$TB" "$TB.t"; echo "$(sha256 "$TB.t")  x" > "$TB.t.sha256"; cp "$TB.sigstore.json" "$TB.t.sigstore.json"
+rc=$(PATH="$T/bin:$PATH" run bash "$V" --tag v0.3.0 "$TB.t"); re=$(grep -A1 -x -- '--certificate-identity-regexp' "$T/args" | tail -1)
+[ "$rc" = 0 ] && [[ "https://github.com/Drums-Labs/drumsd/.github/workflows/release.yml@refs/tags/v0.3.0" =~ $re ]] \
+  && ! [[ "https://github.com/Drums-Labs/drumsd/.github/workflows/release.yml@refs/tags/v0.2.9" =~ $re ]] \
+  && ok "--tag pins the identity to that one tag" || bad "tag pin: rc=$rc re=$re"
+rc=$(run bash "$V" --tag 'v1;rm' "$TB.t"); [ "$rc" = 2 ] && ok "--tag refuses a value that is not a release tag" || bad "bad tag rc=$rc"
 # install.sh wires it in: verifies the tarball next to the unpacked dir and passes --require-signature through
 I="$HERE/install.sh"
 grep -q -- '--require-signature) REQSIG=1' "$I" && ok "install.sh takes --require-signature" || bad "install.sh flag"

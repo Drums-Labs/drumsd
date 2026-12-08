@@ -47,13 +47,17 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
-    let admin = match &cfg.admin_token_file {
-        Some(p) => read_token(p).unwrap_or_else(|e| {
+    let admin = cfg.admin_token_file.as_ref().map(|p| {
+        let a = read_token(p).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2)
-        }),
-        None => token.clone(),
-    };
+        });
+        if a == token {
+            eprintln!("admin_token_file must hold a different token from token_file");
+            std::process::exit(2)
+        }
+        a
+    });
     let listen = cfg.listen.clone();
     let hosts = cfg.hosts.clone();
     let p = pool::Pool::new(cfg, token, admin);

@@ -84,8 +84,19 @@ async fn handle(State(p): State<P>, req: Request) -> Response {
         return jok(json!({"ok": true}));
     }
     let admin = segs_ref.first() == Some(&"pool");
-    let want = if admin { p.admin_token.as_bytes() } else { p.token.as_bytes() };
-    if !bearer(&headers).is_some_and(|t| token_eq(t.as_bytes(), want)) {
+    // /pool/v1/* reads (GET) take the client or the admin token; host registration and drain take only the admin
+    // token, and are refused when the pool has none.
+    let given = bearer(&headers);
+    let is = |want: &str| given.is_some_and(|t| token_eq(t.as_bytes(), want.as_bytes()));
+    let authed = match (admin, method == Method::GET, &p.admin_token) {
+        (false, _, _) => is(&p.token),
+        (true, true, a) => is(&p.token) || a.as_deref().is_some_and(is),
+        (true, false, Some(a)) => is(a),
+        (true, false, None) => {
+            return jerr(403, "host registration and drain need admin_token_file in the pool config", json!({}));
+        }
+    };
+    if !authed {
         return jerr(401, "missing or wrong bearer token", json!({}));
     }
     let body = match to_bytes(req.into_body(), MAX_BODY).await {
@@ -147,7 +158,7 @@ async fn route(p: &P, m: &Method, s: &[&str], query: &str, headers: &HeaderMap, 
         ("GET", ["v1", "slots"]) => list(p, query),
         ("POST", ["v1", "slots"]) => create(p, headers, body, up).await,
         (_, ["v1", "slots", id]) => env_op(p, m, id, "", query, body, up).await,
-        (_, ["v1", "slots", id, op]) => env_op(p, m, id, op, query, body, up).await,
+        (_, ["v1", "slots", id, op]) if ENV_OPS.contains(op) => env_op(p, m, id, op, query, body, up).await,
         ("GET", ["pool", "v1", "hosts"]) => jok(hosts_view(p)),
         ("POST", ["pool", "v1", "hosts"]) => register(p, body).await,
         ("POST", ["pool", "v1", "hosts", name, "drain"]) | ("DELETE", ["pool", "v1", "hosts", name]) => drain(p, name),
@@ -155,6 +166,11 @@ async fn route(p: &P, m: &Method, s: &[&str], query: &str, headers: &HeaderMap, 
         _ => jerr(404, "not found", json!({})),
     }
 }
+
+/// The per-env routes drumsd serves under /v1/slots/{id}/. Only these are forwarded: `op` is a decoded path segment, so
+/// anything else (`..%2F..%2Fcheckpoints%2Fx`) could reach other drumsd routes with the host's token.
+const ENV_OPS: &[&str] =
+    &["gates", "reset", "step", "screenshot", "capture", "branch", "prefork", "quiescent", "quarantine", "release", "verify", "task", "metrics"];
 
 fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -276,6 +292,13 @@ async fn register(p: &P, body: Option<Value>) -> Response {
         Ok(s) => s,
         Err(e) => return jerr(400, format!("host spec: {e}"), json!({})),
     };
+    if spec.token.is_none() {
+        let Some(tf) = &spec.token_file else { return jerr(400, "host spec: token or token_file is required", json!({})) };
+        let want = p.cfg.host_token_dir.join(format!("{}.token", spec.name));
+        if tf != &want {
+            return jerr(400, format!("host spec: token_file must be {}", want.display()), json!({}));
+        }
+    }
     let name = spec.name.clone();
     if let Err(e) = p.add_host(spec) {
         return jerr(409, e, json!({}));

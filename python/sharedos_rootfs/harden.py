@@ -182,6 +182,12 @@ SECCOMP_BLOCKED_SYSCALLS = (
     "nfsservctl",
     "swapon",
     "swapoff",
+    # io_uring and userfaultfd: frequent kernel LPE surface reachable from a user namespace; no desktop app here uses
+    # them (CRIU's lazy pages, the one userfaultfd user, is not used).
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "userfaultfd",
 )
 
 SECCOMP_ERRNO = errno.EPERM

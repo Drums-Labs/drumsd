@@ -40,20 +40,27 @@ def netns_connector(init_pid: int, port: int, proc: str = "/proc", setns=None, t
     setns = setns or os.setns
     newnet = getattr(os, "CLONE_NEWNET", 0x40000000)
 
+    # The namespace fd is opened once, on the first connection, and kept: reopening /proc/<pid>/ns/net per connection
+    # would, after the slot's init exits and its pid is reused by a process of another slot, connect this slot's
+    # clients into that other slot's namespace (proxy.rs holds its fd for the same reason).
+    held: dict = {}
+    lock = threading.Lock()
+
+    def ns_fd() -> int:
+        with lock:
+            if "fd" not in held:
+                held["fd"] = os.open(f"{proc}/{init_pid}/ns/net", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            return held["fd"]
+
     def connect() -> socket.socket:
         box: dict = {}
 
         def work():
-            fd = None
             try:
-                fd = os.open(f"{proc}/{init_pid}/ns/net", os.O_RDONLY)
-                setns(fd, newnet)     # affects only this thread
+                setns(ns_fd(), newnet)     # affects only this thread
                 box["sock"] = socket.create_connection(("127.0.0.1", port), timeout=timeout)
             except BaseException as e:   # reported to the caller, which closes the client
                 box["err"] = e
-            finally:
-                if fd is not None:
-                    os.close(fd)
         t = threading.Thread(target=work)
         t.start()
         t.join()

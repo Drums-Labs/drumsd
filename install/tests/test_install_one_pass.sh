@@ -7,7 +7,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"; ROOT="$(dirname "$HERE")"; I="$HERE/install.sh"; fail=0
 ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; fail=1; }
 line() { grep -n -m1 -F -- "$1" "$I" | cut -d: -f1; }
-v=$(line 'install/verify-release.sh"); [ "$REQSIG" = 0 ] || VR+=(--require-signature)')
+v=$(line 'install/verify-release.sh"); [ "$REQSIG" = 0 ] && VR+=(--allow-unsigned) || VR+=(--require-signature)')
 s=$(line 'sha256sum -c --quiet SHA256SUMS')
 lab=$(line 'sha256sum -c --quiet - || die "lab verifier')
 store=$(line '"/var/lib/drums/verifiers/$VSHA.py"')

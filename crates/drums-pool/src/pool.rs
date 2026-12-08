@@ -179,7 +179,8 @@ impl Drop for InFlight<'_> {
 pub struct Pool {
     pub cfg: Config,
     pub token: String,
-    pub admin_token: String,
+    /// None: /pool/v1/* is read-only with the client token, and host registration and drain are refused.
+    pub admin_token: Option<String>,
     pub boot: String,
     pub hosts: Mutex<HashMap<String, Host>>,
     pub envs: Mutex<HashMap<String, PoolEnv>>,
@@ -270,8 +271,11 @@ pub fn headroom(cfg: &Config, h: &Host, now: Instant) -> Result<f64, Blocked> {
     Ok(1.0 - mem_frac.max(slot_frac).max(cpu_frac))
 }
 
+/// Largest upstream (drumsd) reply the pool buffers.
+const MAX_UPSTREAM_BODY: usize = 128 << 20;
+
 impl Pool {
-    pub fn new(cfg: Config, token: String, admin_token: String) -> P {
+    pub fn new(cfg: Config, token: String, admin_token: Option<String>) -> P {
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(4096)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -347,6 +351,11 @@ impl Pool {
         if let Some(h) = hs.get(&spec.name) {
             if h.state != HostState::Dead && h.state != HostState::Draining {
                 return Err(format!("host {} is already registered ({})", spec.name, h.state.name()));
+            }
+            // A draining host still serving envs keeps its name: replacing it would send those envs' traffic (and the
+            // new spec's token) to whatever URL the new spec names.
+            if h.state == HostState::Draining && h.owned > 0 {
+                return Err(format!("host {} is draining with {} live envs; wait until it is removed", spec.name, h.owned));
             }
         }
         let (tx, _) = watch::channel(0u64);
@@ -515,8 +524,17 @@ impl Pool {
             let r = rb.send().await.map_err(|e| format!("upstream: {e}"))?;
             let st = r.status().as_u16();
             let ct = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-            let b = r.bytes().await.map_err(|e| format!("upstream body: {e}"))?;
-            Ok::<_, String>((st, b.to_vec(), ct))
+            // Cap the reply: a host's body (screenshots included) is far below this; an unbounded one would be buffered
+            // whole in the pool's memory.
+            let mut r = r;
+            let mut b = Vec::new();
+            while let Some(c) = r.chunk().await.map_err(|e| format!("upstream body: {e}"))? {
+                if b.len() + c.len() > MAX_UPSTREAM_BODY {
+                    return Err(format!("upstream body over {} MiB", MAX_UPSTREAM_BODY >> 20));
+                }
+                b.extend_from_slice(&c);
+            }
+            Ok::<_, String>((st, b, ct))
         };
         tokio::select! {
             r = fut => r,

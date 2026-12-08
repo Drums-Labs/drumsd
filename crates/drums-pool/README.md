@@ -10,7 +10,7 @@ Many drumsd hosts behind one drumsd-compatible API. Point the SDK (or the gatewa
 ## What it does
 | | |
 |---|---|
-| hosts | from `hosts` in the config or `POST /pool/v1/hosts` (`name, url, token_file, region, cpus, max_envs, reclaim_orphans`); `POST /pool/v1/hosts/{name}/drain` stops new envs and removes the host once empty |
+| hosts | from `hosts` in the config or `POST /pool/v1/hosts` (`name, url, token` or `token_file, region, cpus, max_envs, reclaim_orphans`); `POST /pool/v1/hosts/{name}/drain` stops new envs and removes the host once empty. Registering and draining need `admin_token_file` (a different token from `token_file`); without it they return 403. A `token_file` sent through the API must be `<host_token_dir>/<name>.token` (default `/etc/drums-pool/hosts`). |
 | health | `GET /v1/health` of every host every `health_interval_s` (2 s); 2 failed polls = suspect (no new envs), no good poll for `dead_after_s` (10 s) = dead |
 | placement | the healthy host with the most headroom: the tightest of memory (MemAvailable - memory promised to creates in flight and to envs younger than `young_env_s` - `mem_floor_pct` of RAM), CPU (load1 / cpus vs `max_load_per_cpu`) and slots (`max_envs`). Memory per desktop is learned per host. Blocked placements are counted by binding constraint (`pool_place_blocked_total{reason}`) |
 | warm slots | `warm_per_host` ready desktops of `warm_image` per host; a create of that image takes one (a task's setup runs on it) |

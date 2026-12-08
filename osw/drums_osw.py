@@ -42,14 +42,17 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import shutil
 import sys
 import tempfile
+import socket
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -62,6 +65,29 @@ TRUSTED_UID = 0                 # lab verifiers must be owned by root (tests poi
 
 def as_list(x):
     return x if isinstance(x, list) else ([] if x is None else [x])
+
+
+def check_fetch_url(url: str, resolve=socket.getaddrinfo) -> None:
+    """A task's download URL is fetched on the host's network, outside every env's metadata firewall, and the file ends
+    up in the desktop the client reads. Only http(s) to public addresses: no file://, no loopback, link-local (cloud
+    metadata), private or other non-global addresses."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError(f"download {url!r}: only http(s) URLs with a host")
+    port = u.port or (443 if u.scheme == "https" else 80)
+    for *_, sa in resolve(u.hostname, port, proto=socket.IPPROTO_TCP):
+        ip = ipaddress.ip_address(sa[0].split("%")[0])
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError(f"download {url!r}: {u.hostname} resolves to non-public address {ip}")
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_fetch_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_CheckedRedirects)
 
 
 def stage(task: dict, cache_dir: str) -> list:
@@ -85,9 +111,10 @@ def stage(task: dict, cache_dir: str) -> list:
             dst = os.path.join(tdir, name)
             if not os.path.exists(dst):
                 err = None
+                check_fetch_url(url)
                 for i in range(3):
                     try:
-                        with urllib.request.urlopen(url, timeout=300) as r, open(dst + ".part", "wb") as f:
+                        with _opener.open(url, timeout=300) as r, open(dst + ".part", "wb") as f:
                             while True:
                                 b = r.read(1 << 20)
                                 if not b:
