@@ -20,7 +20,7 @@ and how it is scored. With a **lab verifier**, the reward is a function you writ
 | step | parameters | runs |
 |---|---|---|
 | `upload_file` | `files: [{"local_path": HOST_PATH, "path": DESKTOP_PATH}]` | copies a host file under `/var/lib/drums/assets` into the desktop (parent directories are created) |
-| `download` | `files: [{"url": URL, "path": DESKTOP_PATH}]` | the host fetches the URL once (cached per task) and copies it in |
+| `download` | `files: [{"url": URL, "path": DESKTOP_PATH}]` | the host fetches the URL once (cached per task) and copies it in; http/https only, and only from public addresses (never loopback, link-local such as the cloud metadata service, or a private range, including through a redirect or a name that resolves there) |
 | `launch` | `command: [...]`, `shell: false` | starts a program in the desktop and returns at once (an app server, Chrome, a file) |
 | `execute` | `command: [...]`, `shell: false` | runs a command in the desktop and waits; a non-zero exit fails the setup |
 | `open` | `path: DESKTOP_PATH` | opens a file with its default app (e.g. LibreOffice Calc for `.xlsx`) |

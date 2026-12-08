@@ -37,19 +37,30 @@ which runs it in the slot as the user with sudo for that step only. Every other 
 
 `upload_file` reads only files under the assets directory (`assets_dir`, default /var/lib/drums/assets; symlinks are
 resolved first): a task names a host file, and any API client can send a task.
+
+A task's `download` and `cloud_file` URLs are fetched HERE, on the host, outside every env's firewall, and the file
+then goes into the desktop. `fetch` opens them over http/https only and connects only to public addresses: never a file
+path, the cloud metadata service, loopback, link-local or a private range, whether named directly, through a redirect
+or through a name that resolves there. Each connection resolves its name once and connects to the address it checked,
+so a resolver that answers differently the second time (DNS rebinding) cannot move it. No proxy from the environment.
 """
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import json
 import logging
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
 import traceback
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -62,6 +73,105 @@ TRUSTED_UID = 0                 # lab verifiers must be owned by root (tests poi
 
 def as_list(x):
     return x if isinstance(x, list) else ([] if x is None else [x])
+
+
+class FetchRefused(ValueError):
+    """A URL the host must not fetch for a task. Not an I/O error: never retried."""
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")      # RFC 6052: the low 32 bits are the IPv4 address a NAT64 gateway reaches
+_6TO4 = ipaddress.ip_network("2002::/16")          # RFC 3056: bits 16..48 are the IPv4 address of the relay
+
+
+def address_allowed(ip: str) -> bool:
+    """A public unicast address: not loopback, link-local (169.254.169.254 is the cloud metadata service), private (the
+    host's network, other hosts, sibling desktops), shared (CGNAT), multicast, reserved or unspecified. An IPv6 address
+    that carries an IPv4 one (IPv4-mapped, NAT64, 6to4) is judged by the IPv4 address too."""
+    a = ipaddress.ip_address(ip.split("%", 1)[0])
+    addrs = [a]
+    if a.version == 6:
+        if a.ipv4_mapped is not None:
+            addrs.append(a.ipv4_mapped)
+        if a in _NAT64:
+            addrs.append(ipaddress.IPv4Address(int(a) & 0xFFFFFFFF))
+        if a.sixtofour is not None:
+            addrs.append(a.sixtofour)
+    return all(x.is_global and not x.is_multicast for x in addrs)
+
+
+def checked_addresses(host: str, port: int) -> list:
+    """Every address `host` resolves to, provided ALL of them are allowed. One that is not refuses the name: a name
+    with a public and a private address would otherwise pass or fail by the resolver's order."""
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError as e:
+        raise urllib.error.URLError(f"cannot resolve {host}: {e}")
+    ips = list(dict.fromkeys(i[4][0] for i in infos))
+    if not ips:
+        raise urllib.error.URLError(f"{host} has no address")
+    for ip in ips:
+        if not address_allowed(ip):
+            raise FetchRefused(f"{host} resolves to {ip}, which is not a public address: a task's files are fetched only "
+                               "from public addresses (never the metadata service, loopback or a private network)")
+    return ips
+
+
+def _connect_checked(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """socket.create_connection, except that the name is resolved once, here, and the socket goes to an address that
+    was checked. http.client calls this for every connection, a redirect's included."""
+    host, port = address
+    err = None
+    for ip in checked_addresses(host, port):
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as e:
+            err = e
+    raise err
+
+
+class _CheckedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _connect_checked
+
+
+class _CheckedHTTPSConnection(http.client.HTTPSConnection):
+    # TLS is still checked against the URL's host name: only the TCP connect is replaced
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _connect_checked
+
+
+class _CheckedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_CheckedHTTPConnection, req)
+
+
+class _CheckedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_CheckedHTTPSConnection, req, context=self._context)
+
+
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise FetchRefused(f"{req.full_url!r} redirects to {newurl!r}: a task's files are fetched over http or https only")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str, timeout: float = 300):
+    """Open a task's URL for reading, as urllib.request.urlopen does. Raises FetchRefused for a URL the host must not
+    fetch. The opener has the http and https handlers only (no file:, ftp: or data:) and no ProxyHandler, so no proxy
+    from the environment carries the request past the address check."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise FetchRefused(f"{url!r}: a task's files are fetched over http or https only")
+    o = urllib.request.OpenerDirector()
+    for h in (_CheckedHTTPHandler(), _CheckedHTTPSHandler(), _CheckedRedirectHandler(), urllib.request.HTTPErrorProcessor(),
+              urllib.request.HTTPDefaultErrorHandler(), urllib.request.UnknownHandler()):
+        o.add_handler(h)
+    return o.open(url, timeout=timeout)
+
 
 
 def stage(task: dict, cache_dir: str) -> list:
@@ -87,7 +197,7 @@ def stage(task: dict, cache_dir: str) -> list:
                 err = None
                 for i in range(3):
                     try:
-                        with urllib.request.urlopen(url, timeout=300) as r, open(dst + ".part", "wb") as f:
+                        with fetch(url, timeout=300) as r, open(dst + ".part", "wb") as f:
                             while True:
                                 b = r.read(1 << 20)
                                 if not b:
@@ -96,6 +206,9 @@ def stage(task: dict, cache_dir: str) -> list:
                         os.chmod(dst + ".part", 0o444)      # shared by every run: never written again
                         os.rename(dst + ".part", dst)
                         err = None
+                        break
+                    except FetchRefused as e:
+                        err = f"refused: {e}"
                         break
                     except Exception as e:  # noqa: BLE001
                         err = f"{type(e).__name__}: {e}"

@@ -24,6 +24,18 @@ then performance, then pins.
   `CheckerTimeout` after the checker returns, or raises something else, past its deadline. `osw/tests` covers a
   checker that returns 0, one with a bare `except:` and one that raises another error after catching the timeout.
 
+**Security**
+- **A task's download URLs are fetched from public addresses only.** The host fetches a task's `download` and
+  `cloud_file` URLs outside every env's firewall and copies the file into the desktop, and any API client can send a
+  task. They went to `urllib.request.urlopen`, which also opened `file:` paths on the host, the cloud metadata service,
+  loopback (drumsd's own API and the env guest servers) and the private network. `osw/drums_osw.py` `fetch` now
+  allows http and https only, refuses a name when any of its addresses is not public (IPv4-mapped, NAT64 and 6to4
+  addresses are judged by the IPv4 address they carry), checks every redirect the same way, and ignores proxy
+  variables. Each connection resolves its name once and connects to the address it checked: checking a name and then
+  letting the HTTP client resolve it again would let a name that answers a public address first and a private one
+  second (DNS rebinding) through. A refused URL fails the setup at once and is not retried. `osw/tests/test_osw_fetch.py`
+  covers `file:`, loopback, a rebinding name, a name with one private address, redirects and the address ranges.
+
 **Reliability**
 - **drums-pool: a create whose client gives up no longer jams the queue.** A create that waits for capacity holds a
   ticket in the pool's queue, and only the ticket at the head may place. The ticket left the queue when the create was
