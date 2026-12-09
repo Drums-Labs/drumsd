@@ -368,6 +368,16 @@ class Arm:
         except PlanError as e:
             raise ArmError(f"service plan refused: {e}")
         json.dump(plan, open(p["plan"], "w"), indent=2)
+        # rules the slot's own net namespace carries that a restore into an empty namespace must replay (drumsd's
+        # netns_fast hook applies <slot dir>/netns.nft; CRIU's own restore replays them from its images)
+        from .tree import slot_nft_rules
+        rules_path = os.path.join(p["dir"], "netns.nft")
+        rules = slot_nft_rules(plan)
+        if rules:
+            with open(rules_path, "w") as f:
+                f.write(rules)
+        elif os.path.exists(rules_path):
+            os.unlink(rules_path)
         if hardened:
             self.userns.prepare_access(os.path.abspath(self.cfg["state_dir"]), p["dir"], p["plan"], (p["upper"], p["work"], p["merged"]), base)
         if os.path.exists(p["tree_log"]):    # never append a new start to an old failure's traceback; keep the old one

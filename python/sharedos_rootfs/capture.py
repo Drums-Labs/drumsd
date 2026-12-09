@@ -40,6 +40,8 @@ from .branch import COPIED_RECORDS
 from .candidate import SLOT_MARKER, OwnershipError, loopback_ok, source_sha256
 from .pageshare import PageshareArm
 
+NETNS_RULES = "netns.nft"     # the slot's own nft rules, replayed by drumsd's restore hook (tree.slot_nft_rules)
+
 CLK = os.sysconf("SC_CLK_TCK")
 
 
@@ -199,9 +201,10 @@ class CaptureArm(PageshareArm):
             t0 = time.monotonic()
             self._run(("cp", "-a", "--reflink=auto", pp["upper"], os.path.join(pq["dir"], "upper.snap")), "copy upper layer", 1800)
             t["copy_upper_s"] = round(time.monotonic() - t0, 3)
-        sp = os.path.join(pp["dir"], "service-plan.json")
-        if os.path.isfile(sp):
-            shutil.copyfile(sp, os.path.join(pq["dir"], "service-plan.json"))
+        for rec in ("service-plan.json", NETNS_RULES):
+            sp = os.path.join(pp["dir"], rec)
+            if os.path.isfile(sp):
+                shutil.copyfile(sp, os.path.join(pq["dir"], rec))
         for d in ("upper", "work"):
             os.makedirs(os.path.join(pq["dir"], d))
         self._record(into, state="dumped")

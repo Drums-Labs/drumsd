@@ -1569,6 +1569,12 @@ impl Manager {
         let hook = hook::write_script(&hook_dir, &self.exe).map_err(|e| fail(FailureClass::Infra, format!("hook: {e}"), &gates, &t))?;
         if self.cfg.netns_fast {
             std::fs::write(hook_dir.join("netns-lo-up"), b"").map_err(|e| fail(FailureClass::Infra, format!("hook: {e}"), &gates, &t))?;
+            // the checkpoint's own nft rules (a slot profile's, `netns.nft` beside its images): CRIU's restore would replay
+            // them from its images; into an empty namespace the hook applies them, before any restored task runs
+            let rules = slotfs::paths(&self.cfg.state_dir, c.slot).dir.join(hook::NETNS_RULES);
+            if rules.exists() {
+                std::fs::copy(&rules, hook_dir.join(hook::NETNS_RULES)).map_err(|e| fail(FailureClass::Infra, format!("hook: {e}"), &gates, &t))?;
+            }
         }
         if self.cfg.incremental_capture {
             std::fs::write(hook_dir.join("softdirty-clear"), b"").map_err(|e| fail(FailureClass::Infra, format!("hook: {e}"), &gates, &t))?;

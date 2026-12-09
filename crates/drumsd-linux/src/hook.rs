@@ -42,11 +42,28 @@ fn note(dir: &str, action: &str, start: f64) {
     }
 }
 
+/// A checkpoint's nft rules, applied in the slot's net namespace right after `lo` comes up (netns_fast).
+pub const NETNS_RULES: &str = "netns.nft";
+
+fn apply_rules(dir: &str) -> Result<(), String> {
+    let rules = Path::new(dir).join(NETNS_RULES);
+    if !rules.exists() {
+        return Ok(());
+    }
+    // this process is already in the slot's net namespace (lo_up's setns); nft is the host's
+    let nft = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"].into_iter().find(|p| Path::new(p).exists()).ok_or("nft not found on the host")?;
+    let out = std::process::Command::new(nft).arg("-f").arg(&rules).output().map_err(|e| format!("{nft}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nft -f {}: {}", rules.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
 pub fn hook_main(dir: &str) -> i32 {
     let start = crate::now_epoch();
     let action = std::env::var("CRTOOLS_SCRIPT_ACTION").unwrap_or_default();
     if action == "setup-namespaces" && Path::new(dir).join("netns-lo-up").exists() {
-        let rc = match lo_up(&std::env::var("CRTOOLS_INIT_PID").unwrap_or_default()) {
+        let rc = match lo_up(&std::env::var("CRTOOLS_INIT_PID").unwrap_or_default()).and_then(|()| apply_rules(dir)) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("drumsd hook: lo up: {e}");

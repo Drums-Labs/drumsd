@@ -43,7 +43,8 @@ from .arm import ArmError
 from .candidate import SLOT_MARKER, CandidateArm, OwnershipError, source_sha256
 
 REQUIRED_RECORDS = ("netstate-pre-dump.json", "mounts-pre-dump.json", "locks-dumped.json")
-COPIED_RECORDS = REQUIRED_RECORDS + ("locks-census.json", "images-manifest.json", "dump.log", "service-plan.json")
+COPIED_RECORDS = REQUIRED_RECORDS + ("locks-census.json", "images-manifest.json", "dump.log", "service-plan.json",
+                                       "netns.nft")
 
 
 CG_ROOT = "/sys/fs/cgroup"

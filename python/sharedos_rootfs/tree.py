@@ -253,6 +253,12 @@ def control_redirect_nft(cp: dict) -> str:
             "}\n")
 
 
+def slot_nft_rules(plan: dict) -> str:
+    """The nft rules this slot's net namespace gets at its start (bring_up) that a restore must carry too."""
+    cp = (plan.get("oci") or {}).get("control_proxy") if plan.get("profile") == "oci" else None
+    return control_redirect_nft(cp) if cp else ""
+
+
 def oci_services(plan: dict) -> list:
     """Profile `oci`: the image's own start (Entrypoint + Cmd, as its configured user, in its WorkingDir) IS the desktop;
     Drums adds only its guest shim on the guest port (the image has no OSWorld server) and the readiness probes the
@@ -631,9 +637,9 @@ def bring_up(plan: dict, ops: Ops, marker: str = "?", getpid=os.getpid) -> None:
                         "CRIU would refuse to dump it")
     # The firewall first: nft is exec'd, and an exec after the bounding-set drop has no CAP_NET_ADMIN (it is not in the allowlist, so
     # nothing in the slot can ever change these rules); loaded here it is in place before any service exists.
-    cp = (plan.get("oci") or {}).get("control_proxy") if plan["profile"] == "oci" else None
-    if cp:
-        ops.apply_nft(control_redirect_nft(cp))     # before the bounding-set drop, like the firewall: fixed for the slot
+    rules = slot_nft_rules(plan)
+    if rules:
+        ops.apply_nft(rules)     # before the bounding-set drop, like the firewall: fixed for the slot
     if plan.get("harden", True):           # absent = hardened; false only with the trusted-only opt-out (harden.enabled)
         ops.apply_metadata_firewall()      # block metadata/host-local egress in the slot's own net namespace
         ops.harden_runtime()               # no_new_privs + cap bounding-set drop + seccomp, before any mount

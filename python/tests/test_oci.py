@@ -300,3 +300,11 @@ def test_supervisor_http_probe_reads_a_status_over_a_plain_socket():
                               get=lambda u: 503)
     with pytest.raises(ValueError):
         supervisor.http_status("http://10.0.0.1:80/")
+
+
+def test_slot_nft_rules_only_for_an_oci_control_proxy():
+    assert tree.slot_nft_rules(_plan()) == ""
+    assert "redirect to :18766" in tree.slot_nft_rules(_plan(control_proxy=dict(CP)))
+    p = _plan(control_proxy=dict(CP))
+    p["profile"] = "gnome_x11"
+    assert tree.slot_nft_rules(p) == ""
