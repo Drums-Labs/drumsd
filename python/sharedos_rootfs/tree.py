@@ -95,9 +95,12 @@ def mount_steps(plan: dict) -> list:
     s += [("mkdir", f"{m}/dev/pts"),
           ("run", ["mount", "-t", "devpts", "-o", f"newinstance,ptmxmode=0666,mode=0620,gid={tty_gid}", "devpts", f"{m}/dev/pts"]),
           ("symlink", "pts/ptmx", f"{m}/dev/ptmx"),
-          ("mkdir", f"{m}/dev/shm"), ("run", ["mount", "-t", "tmpfs", "-o", "mode=1777,size=512m", "tmpfs", f"{m}/dev/shm"]),
-          ("run", ["mount", "-t", "tmpfs", "-o", "mode=1777,size=1g", "tmpfs", f"{m}/tmp"]),
-          ("run", ["mount", "-t", "tmpfs", "-o", "mode=755,size=256m", "tmpfs", f"{m}/run"])]
+          ("mkdir", f"{m}/dev/shm"), ("run", ["mount", "-t", "tmpfs", "-o", "mode=1777,size=512m", "tmpfs", f"{m}/dev/shm"])]
+    if plan.get("profile") != "oci":
+        # A bring-your-own image keeps its own /tmp and /run (in the overlay, as a container runtime leaves them): its
+        # start may rely on what the image ships there (directories its supervisord's pid and socket files go in).
+        s += [("run", ["mount", "-t", "tmpfs", "-o", "mode=1777,size=1g", "tmpfs", f"{m}/tmp"]),
+              ("run", ["mount", "-t", "tmpfs", "-o", "mode=755,size=256m", "tmpfs", f"{m}/run"])]
     pv = plan.get("procview")
     if pv:
         # the slot's own memory/CPU view (drumsd procview), bound read-only over the kernel's files; the source must be the
@@ -206,11 +209,86 @@ def _check_identity(plan: dict) -> None:
         raise PlanError(f"hostname {hn!r} from the image is not a valid host name")
 
 
+SHIM_PLACEHOLDER = "@@drums-guest-shim-source@@"
+ROOT_TOKEN_ENV = "DRUMS_ROOT_EXEC_TOKEN"
+# Docker's /etc/hosts for a container with no network of its own: what a bring-your-own image gets when it ships none
+DEFAULT_HOSTS = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+
+
+def oci_env(plan: dict) -> dict:
+    """The environment the image's own start runs with: the image's Env (its config), then the template's `env`
+    (rootfs-config `oci.env`: the values a deploy would pass, baked into the template), then Drums' own variables."""
+    o = plan["oci"]
+    env = {"PATH": SECURE_PATH}
+    env.update(o.get("env") or {})
+    env.update(o.get("extra_env") or {})
+    env.update(DRUMS_ENV)
+    if o.get("hostname"):
+        env.setdefault("HOSTNAME", o["hostname"])
+    return env
+
+
+def oci_services(plan: dict) -> list:
+    """Profile `oci`: the image's own start (Entrypoint + Cmd, as its configured user, in its WorkingDir) IS the desktop;
+    Drums adds only its guest shim on the guest port (the image has no OSWorld server) and the readiness probes the
+    template names. Nothing of the image's start is reproduced or replaced."""
+    o, u = plan["oci"], plan["user"]
+    if not o.get("argv"):
+        raise PlanError("the image has no Entrypoint or Cmd")
+    run_as = str(o.get("user") or "root")
+    if run_as in ("root", "0"):
+        as_user = {"user": "root"}
+    elif run_as in (u["name"], str(u["uid"])):
+        as_user = {}
+    else:
+        raise PlanError(f"the image starts as {run_as!r}; the oci profile runs a start as root or as the desktop user {u['name']!r}")
+    display = o.get("display")
+    if not (isinstance(display, str) and re.fullmatch(r":\d{1,3}", display)):
+        raise PlanError(f"no usable X display for the image ({display!r})")
+    sock = f"/tmp/.X11-unix/X{display[1:]}"
+    python = plan["inspection"]["binaries"].get("python3")
+    if not python:
+        raise PlanError("the guest shim needs the image's python3, which the image does not contain")
+    # The guest service on the guest port answers as the desktop user, as the OSWorld server does: drumsd's step,
+    # screenshot, exec and state hash, and every agent that acts through them, get no more than that user has.
+    specs = [{"name": "entrypoint", "argv": list(o["argv"]), "cwd": o.get("working_dir") or "/", "env": "oci", **as_user,
+              "wait": {"path": sock, "timeout_s": int(o.get("display_timeout_s") or 120)}, "critical": True},
+             {"name": "server", "argv": [python, "-c", SHIM_PLACEHOLDER, "--port", str(plan["guest_service_port"]),
+                                         "--display", display, "--cwd", u["home"]],
+              "env": "oci_user", "wait": {"tcp": ["127.0.0.1", plan["guest_service_port"]], "timeout_s": 60},
+              "critical": True}]
+    rport = o.get("root_exec_port")
+    if rport is not None:
+        # `docker exec` for a harness that needs root in the desktop (AgentEnv writes its clock follower's config through
+        # its sandbox's root channel): a second shim as root, in the image's WorkingDir, that answers only a caller with
+        # the template's bearer token. The token is in this process's environment only (root's, unreadable to the
+        # desktop user), never in an argv, a file of the image or the user's environment.
+        if not (isinstance(rport, int) and not isinstance(rport, bool) and 1024 <= rport <= 65535
+                and rport != plan["guest_service_port"]):
+            raise PlanError(f"oci.root_exec_port {rport!r} must be a port 1024-65535 other than the guest port")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", str(o.get("root_exec_token") or "")):
+            raise PlanError("oci.root_exec_port needs a root exec token of 32-128 URL-safe characters (oci.root_exec_token_file)")
+        specs.append({"name": "root-exec", "argv": [python, "-c", SHIM_PLACEHOLDER, "--port", str(rport), "--display", display,
+                                                    "--cwd", o.get("working_dir") or "/", "--token-env", ROOT_TOKEN_ENV],
+                      "env": "oci", "env_extra": {ROOT_TOKEN_ENV: o["root_exec_token"]}, "user": "root",
+                      "wait": {"tcp": ["127.0.0.1", rport], "timeout_s": 60}, "critical": True})
+    for i, pr in enumerate(o.get("ready") or []):
+        url = pr.get("http") if isinstance(pr, dict) else None
+        if not (isinstance(url, str) and re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/\S*", url)):
+            raise PlanError(f"oci.ready[{i}] must be {{\"http\": \"http://127.0.0.1:PORT/PATH\"}}, got {pr!r}")
+        specs.append({"name": f"ready-{i}", "kind": "probe", "http": url, "timeout_s": int(pr.get("timeout_s") or 180),
+                      "critical": True})
+    return specs
+
+
 def services_plan(plan: dict) -> list:
     """Specs {name, argv, cwd, wait, critical}. Raises PlanError when the inspection cannot support the profile."""
     insp = plan["inspection"]
     if not insp.get("ok_for_server"):
         raise PlanError(f"inspection is not ok_for_server: {insp.get('blockers')}")
+    if plan["profile"] == "oci":
+        _check_identity(plan)
+        return oci_services(plan)
     bins, uid = insp["binaries"], plan["user"]["uid"]
     _check_identity(plan)
     width_height = plan["screen"].rsplit("x", 1)[0]
@@ -294,6 +372,10 @@ def exec_argv(line: str) -> list:
 
 
 def payload_envs(plan: dict) -> dict:
+    if plan.get("profile") == "oci":
+        env = oci_env(plan)
+        # the desktop user's: what a login of that user would set over the image's Env
+        return {"oci": env, "oci_user": dict(env, **identity_env(plan))}
     return {"session_base": user_env(plan), "service_base": service_env(plan)}
 
 
@@ -462,6 +544,10 @@ class Ops:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "supervisor.py")) as f:
             return f.read()
 
+    def shim_source(self) -> str:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest_shim.py")) as f:
+            return f.read()
+
     def pivot_root(self, new_root):
         pivot_root_into(new_root)
 
@@ -508,6 +594,11 @@ def bring_up(plan: dict, ops: Ops, marker: str = "?", getpid=os.getpid) -> None:
         ops.apply_metadata_firewall()      # block metadata/host-local egress in the slot's own net namespace
         ops.harden_runtime()               # no_new_privs + cap bounding-set drop + seccomp, before any mount
     src = ops.supervisor_source()          # read while the host filesystem is still the root
+    if any(SHIM_PLACEHOLDER in sp.get("argv", ()) for sp in specs):
+        shim = ops.shim_source()           # the guest shim goes in as -c text too: no file is added to the image
+        for sp in specs:
+            if "argv" in sp:
+                sp["argv"] = [shim if a == SHIM_PLACEHOLDER else a for a in sp["argv"]]
     for step in mount_steps(plan):
         getattr(ops, step[0])(*step[1:]) if step[0] != "run" else ops.run(step[1])
     ops.lo_up()
@@ -520,6 +611,11 @@ def bring_up(plan: dict, ops: Ops, marker: str = "?", getpid=os.getpid) -> None:
     # everything the services need on disk is prepared through the overlay's host-visible path BEFORE the pivot
     ops.prepare_dir(f"{m}/run/user/{u['uid']}", 0o700, u["uid"], u["gid"])
     ops.prepare_dir(f"{m}/tmp/.X11-unix", 0o1777)
+    if plan.get("profile") == "oci" and not (plan["oci"].get("etc_hosts_has_localhost")):
+        # the image ships no /etc/hosts naming localhost (a container runtime writes one): the same lines, in the upper layer
+        ops.write_file(f"{m}/etc/hosts", DEFAULT_HOSTS)
+    if plan.get("profile") == "oci":
+        ops.symlink("/proc/mounts", f"{m}/etc/mtab")      # as a container runtime adds it when the image has none
     # Owned by the image user: Xorg opens its own -logfile AFTER the privilege drop; the supervisor's per-service logs are opened by root.
     ops.prepare_dir(f"{m}/var/log/sharedos", 0o755, u["uid"], u["gid"])
     for spec in specs:

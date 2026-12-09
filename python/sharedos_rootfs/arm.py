@@ -31,7 +31,13 @@ from . import display_stage as ds
 from . import launch as L
 from .rootfs_inspect import exec_argv
 
-PROFILES = ("gnome_x11", "display_only")
+PROFILES = ("gnome_x11", "display_only", "oci")
+# rootfs-config `oci` keys (profile oci): the values a deploy would pass in the environment, baked into the template
+# (`env`); readiness probes of the image's own services (`ready`: [{"http": "http://127.0.0.1:PORT/PATH",
+# "timeout_s": N}]); how long its start may take to bring X up (`display_timeout_s`); the hostname of its desktops
+# (`hostname`); an optional root exec channel, `docker exec` for a harness (`root_exec_port`, guarded by the bearer
+# token in `root_exec_token_file`, a root-only host file). The guest port's shim always answers as the desktop user.
+OCI_CONFIG_KEYS = ("env", "ready", "display_timeout_s", "hostname", "root_exec_port", "root_exec_token_file")
 TOOLS = ("criu", "unshare", "nsenter", "setsid", "systemd-run")
 HEAVY = ("upper", "upper.snap", "work", "merged", "images")
 
@@ -62,7 +68,15 @@ def load_config(path: str) -> dict:
         raise ArmError("config.screen must look like 1920x1080x24")
     if "display_stage_deb" in cfg and not (isinstance(cfg["display_stage_deb"], str) and cfg["display_stage_deb"]):
         raise ArmError("config.display_stage_deb must be a path string")
-    if cfg["image_sha256"] != pins.IMAGE_QCOW_SHA256:
+    oci = cfg["profile"] == "oci"
+    if oci:
+        # a bring-your-own image is pinned by its own ext4 image's sha256 (sharedos_rootfs.oci import), checked at attach
+        if not re.fullmatch(r"[0-9a-f]{64}", str(cfg["image_sha256"])):
+            raise ArmError("config.image_sha256 must be the imported image's ext4 sha256 (64 lowercase hex)")
+        extra = set(cfg.get("oci") or {}) - set(OCI_CONFIG_KEYS)
+        if extra:
+            raise ArmError(f"config.oci has unknown key(s) {sorted(extra)}; known: {OCI_CONFIG_KEYS}")
+    elif cfg["image_sha256"] != pins.IMAGE_QCOW_SHA256:
         raise ArmError("config.image_sha256 is not the pinned OSWorld image: this arm must run the exact same image")
     if not os.path.isdir(cfg["lower"]):
         raise ArmError(f"config.lower {cfg['lower']} is not a directory (is the image mounted read-only?)")
@@ -77,7 +91,12 @@ def load_config(path: str) -> dict:
     if any(k not in cfg["_inspection"] for k in ("system_bus", "session", "groups", "hostname", "login")):
         raise ArmError("the inspection predates the system_bus/session/groups/hostname/login facts: regenerate it with `python -m sharedos_rootfs.rootfs_inspect` "
                        "(an old inspection must not be reused)")
-    if cfg["_inspection"].get("image_sha256") != pins.IMAGE_QCOW_SHA256:
+    if oci:
+        if cfg["_inspection"].get("oci") is None:
+            raise ArmError("profile oci needs an inspection made with --oci-record (the image's own start and display)")
+        if cfg["_inspection"].get("image_sha256") != cfg["image_sha256"]:
+            raise ArmError(f"the inspection records image {cfg['_inspection'].get('image_sha256')!r}, not config.image_sha256")
+    elif cfg["_inspection"].get("image_sha256") != pins.IMAGE_QCOW_SHA256:
         raise ArmError("the inspection does not record the pinned image sha256 (inspect with --mount-state from `image attach`): "
                        f"got {cfg['_inspection'].get('image_sha256')!r}")
     return cfg
@@ -93,10 +112,13 @@ def build_plan(cfg: dict, slot: int, inspection: dict = None) -> dict:
     p = L.slot_paths(cfg["state_dir"], slot)
     insp = inspection or cfg["_inspection"]       # the effective one when a display driver was staged for this slot
     srv = insp["server"]
-    launcher = next((x for x in insp["launchers"] if x["exec"]), None)
-    argv = exec_argv(launcher["exec"][0]) if launcher else ["python3", srv["path"]]
-    cwd = (launcher["working_directory"][0] if launcher and launcher["working_directory"]
-           else os.path.dirname(srv["path"]))
+    launcher = next((x for x in insp["launchers"] if x["exec"]), None) if srv else None
+    if srv:
+        argv = exec_argv(launcher["exec"][0]) if launcher else ["python3", srv["path"]]
+        cwd = (launcher["working_directory"][0] if launcher and launcher["working_directory"]
+               else os.path.dirname(srv["path"]))
+    else:
+        argv, cwd = [], "/"      # profile oci: the guest service is the Drums guest shim (tree.oci_services)
     env = {}
     for line in (launcher["environment"] if launcher else []):
         # systemd.exec(5) Environment=: a space-separated list of assignments with shell-like quoting
@@ -108,13 +130,23 @@ def build_plan(cfg: dict, slot: int, inspection: dict = None) -> dict:
     u = insp["user"]
     # the agent acts as this user: no group that grants root (sudo, admin, wheel) is applied (no privilege escalation)
     sup = [g for g in insp["groups"]["user_supplementary"] if g["name"] not in ADMIN_GROUPS]
+    oci = None
+    if cfg["profile"] == "oci":
+        o, oc = insp["oci"], cfg.get("oci") or {}
+        oci = {"argv": o["argv"], "env": o["env"], "extra_env": dict(oc.get("env") or {}), "user": o["user"],
+               "working_dir": o["working_dir"], "display": o["display"],
+               "root_exec_port": oc.get("root_exec_port"), "root_exec_token": _root_token(oc),
+               "ready": list(oc.get("ready") or []), "display_timeout_s": oc.get("display_timeout_s"),
+               "hostname": oc.get("hostname") or insp["hostname"]["etc_hostname"] or "drums-desktop",
+               "etc_hosts_has_localhost": o["etc_hosts_has_localhost"]}
     return {"lower": cfg["lower"], "upper": p["upper"], "work": p["work"], "merged": p["merged"],
             "user": {**{k: u[k] for k in ("name", "uid", "gid", "home", "shell")},
                      # the IMAGE's own supplementary memberships (from its /etc/group), applied under setgroups; never the host's
                      "groups": [g["gid"] for g in sup],
                      "group_names": [g["name"] for g in sup],
                      "dropped_admin_groups": [g["name"] for g in insp["groups"]["user_supplementary"] if g["name"] in ADMIN_GROUPS]},
-            "tty_gid": insp["groups"]["tty_gid"], "hostname": insp["hostname"]["etc_hostname"],
+            "tty_gid": insp["groups"]["tty_gid"],
+            "hostname": oci["hostname"] if oci else insp["hostname"]["etc_hostname"], "oci": oci,
             "hostname_mapped_in_hosts": insp["hostname"]["etc_hosts_maps_it"], "display": ":0", "screen": cfg["screen"],
             "profile": cfg["profile"], "guest_service_port": cfg["guest_service_port"],
             "inspection": {**{k: insp[k] for k in ("ok_for_server", "blockers", "binaries", "display", "system_bus", "session")},
@@ -124,12 +156,25 @@ def build_plan(cfg: dict, slot: int, inspection: dict = None) -> dict:
             "procview": ({"dir": cfg["procview_dir"], "files": dict(cr_procview_files())} if cfg.get("procview_dir") else None)}
 
 
+def _root_token(oc: dict):
+    path = oc.get("root_exec_token_file")
+    if not path:
+        return None
+    st = os.stat(path)
+    if st.st_uid != 0 or st.st_mode & 0o077:
+        raise ArmError(f"{path} must be owned by root and readable by root only (mode 0600)")
+    with open(path) as f:
+        return f.read().strip()
+
+
 def cr_procview_files():
     from .criu_root import PROCVIEW_FILES
     return PROCVIEW_FILES
 
 
 def display_procs(cfg: dict) -> str:
+    if cfg["profile"] == "oci":
+        return "Xvfb" if cfg["_inspection"]["display"]["decision"] == "xvfb_in_image" else ""
     d = cfg["_inspection"]["display"]["decision"]
     if d == "needs_added_display_package" and cfg.get("display_stage_deb"):
         d = "xorg_dummy_staged"
@@ -335,6 +380,10 @@ class Arm:
         configured, stage its dummy driver into the slot's UPPER layer (never the image) and say so in the inspection;
         otherwise the image's own inspection is used unchanged. Anything unproven fails closed."""
         insp, deb = self.cfg["_inspection"], self.cfg.get("display_stage_deb")
+        if self.cfg["profile"] == "oci":
+            if deb:
+                raise ArmError("config.display_stage_deb with profile oci: the image starts its own display; nothing is added")
+            return insp
         needs = insp["display"]["decision"] == "needs_added_display_package"
         if not needs:
             if deb:

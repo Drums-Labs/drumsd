@@ -1,6 +1,6 @@
 """Inspect a mounted (read-only) OSWorld root filesystem and decide what the slot runtime can use.
 
-  python -m sharedos_rootfs.rootfs_inspect ROOT --out inspection.json --mount-state STATE.json
+  python -m sharedos_rootfs.rootfs_inspect ROOT --out inspection.json --mount-state STATE.json [--oci-record REC.json]
 
 STATE.json is the file `python -m sharedos_rootfs.image attach` wrote; its verified image_sha256 is recorded in the
 inspection, and the arm refuses an inspection that does not carry the pinned image hash.
@@ -379,8 +379,48 @@ def exec_argv(line: str) -> list:
     return shlex.split(line)
 
 
-def inspect_rootfs(root: str, image_sha256=None) -> dict:
-    """image_sha256: the sha256 `image attach` verified for the qcow2 that `root` is mounted from (None = unknown)."""
+def x11_lib(root):
+    """The image's libX11 (the guest shim takes screenshots through it), or None."""
+    for pat in ("usr/lib/*/libX11.so.6", "usr/lib/libX11.so.6", "lib/*/libX11.so.6", "usr/lib64/libX11.so.6"):
+        hits = sorted(glob.glob(os.path.join(root, pat)))
+        if hits:
+            return "/" + os.path.relpath(hits[0], root)
+    return None
+
+
+def oci_facts(root, record, users_found):
+    """What the `oci` profile needs from a bring-your-own image (sharedos_rootfs.oci import record): its own start
+    (Entrypoint + Cmd), its environment, the X display it starts (DISPLAY in its Env), the desktop user, libX11 for
+    the guest shim. Returns (facts, blockers)."""
+    oci = dict(record.get("oci") or {})
+    env = {}
+    for kv in oci.get("Env") or []:
+        k, _, v = kv.partition("=")
+        env[k] = v
+    argv = list(oci.get("Entrypoint") or []) + list(oci.get("Cmd") or [])
+    blockers = []
+    if not argv:
+        blockers.append("the image has no Entrypoint or Cmd: nothing starts its desktop")
+    if not re.fullmatch(r":\d{1,3}", env.get("DISPLAY", "")):
+        blockers.append(f"the image's Env sets no X DISPLAY (got {env.get('DISPLAY')!r}): the guest shim cannot find its screen")
+    lib = x11_lib(root)
+    if lib is None:
+        blockers.append("libX11.so.6 not found in the image: the guest shim cannot take screenshots")
+    run_as = (oci.get("User") or "root").split(":")[0]
+    hosts = (_read(os.path.join(root, "etc/hosts")) or b"").decode(errors="replace")
+    facts = {"argv": argv, "env": env, "user": run_as, "working_dir": oci.get("WorkingDir") or "/",
+             "display": env.get("DISPLAY"), "libx11": lib, "exposed_ports": sorted((oci.get("ExposedPorts") or {}).keys()),
+             "labels": oci.get("Labels") or {}, "stop_signal": oci.get("StopSignal"),
+             "etc_hosts_has_localhost": any("localhost" in l.split("#")[0].split()[1:] for l in hosts.splitlines()),
+             "source": record.get("source"), "ext4_sha256": (record.get("ext4") or {}).get("sha256")}
+    return facts, blockers
+
+
+def inspect_rootfs(root: str, image_sha256=None, oci_record=None) -> dict:
+    """image_sha256: the sha256 `image attach` verified for the qcow2 that `root` is mounted from (None = unknown).
+    oci_record: the `sharedos_rootfs.oci import` record of a bring-your-own image (profile `oci`): its desktop is the
+    image's own start and the guest service is the Drums guest shim, so the OSWorld server and its modules are not
+    required; its own facts (oci_facts) are."""
     root = os.path.abspath(root)
     rel = os_release(root)
     us = users(root)
@@ -397,25 +437,35 @@ def inspect_rootfs(root: str, image_sha256=None) -> dict:
     else:
         display = "needs_added_display_package"
     user = next((u for u in us if u["name"] == "user"), None)
+    if user is None and oci_record is not None and us:
+        user = us[0]       # a bring-your-own image: its first account with uid>=1000 is the desktop user
     passwd = (_read(os.path.join(root, "etc/passwd")) or b"").decode(errors="replace")
     system_bus = {"system_conf": _exists(root, "usr/share/dbus-1/system.conf") or _exists(root, "etc/dbus-1/system.conf"),
                   "messagebus_user": any(l.split(":")[0] == "messagebus" for l in passwd.splitlines()),
                   "machine_id": _exists(root, "var/lib/dbus/machine-id") or _exists(root, "etc/machine-id")}
     blockers = []
+    oci = None
+    if oci_record is not None:
+        oci, oci_blockers = oci_facts(root, oci_record, us)
+        blockers += oci_blockers
+        if image_sha256 and oci["ext4_sha256"] != image_sha256:
+            blockers.append(f"the import record is of another image ({oci['ext4_sha256']}) than the one mounted ({image_sha256})")
     if not rel:
         blockers.append("/etc/os-release missing: this does not look like a root filesystem")
     if user is None:
         blockers.append(f"no 'user' account with uid>=1000 (found {[u['name'] for u in us]})")
-    if not servers:
+    if oci is not None:
+        pass        # the guest service is the Drums guest shim, not a server in the image
+    elif not servers:
         blockers.append("no OSWorld guest server main.py found (a main.py serving /screenshot and /execute)")
     elif len(servers) > 1:
         blockers.append(f"ambiguous: {len(servers)} candidate server main.py files {[s['path'] for s in servers]}")
     if "python3" not in bins:
         blockers.append("python3 not found in the image")
-    for m in ("pyautogui", "flask", "Xlib"):
+    for m in (() if oci is not None else ("pyautogui", "flask", "Xlib")):
         if m not in mods:
             blockers.append(f"python module {m} not found in the image")
-    if "dbus-daemon" not in bins:
+    if "dbus-daemon" not in bins and oci is None:
         blockers.append("dbus-daemon not found in the image")
     return {
         "root": root, "image_sha256": image_sha256, "os_release": {k: rel.get(k) for k in ("ID", "VERSION_ID", "PRETTY_NAME", "VERSION_CODENAME")},
@@ -430,7 +480,7 @@ def inspect_rootfs(root: str, image_sha256=None) -> dict:
                     "note": "added packages go in the upper layer and are a recorded difference from the exact image"},
         "gnome_shell_present": "gnome-shell" in bins, "systemd_present": "systemctl" in bins,
         "server_matches_pinned_public_source": bool(server and server["matches_pinned_public_source"]),
-        "blockers": blockers, "ok_for_server": not blockers,
+        "oci": oci, "blockers": blockers, "ok_for_server": not blockers,
     }
 
 
@@ -451,9 +501,13 @@ def _mount_state_sha(path):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    oci_rec = None
+    if len(a) >= 2 and a[-2] == "--oci-record":
+        oci_rec = json.load(open(a[-1]))
+        a = a[:-2]
     if len(a) not in (3, 5) or a[1] != "--out" or (len(a) == 5 and a[3] != "--mount-state"):
         sys.exit(__doc__)
-    rep = inspect_rootfs(a[0], _mount_state_sha(a[4]) if len(a) == 5 else None)
+    rep = inspect_rootfs(a[0], _mount_state_sha(a[4]) if len(a) == 5 else None, oci_rec)
     with open(a[2], "x") as f:
         json.dump(rep, f, indent=2)
     print(json.dumps({"ok_for_server": rep["ok_for_server"], "blockers": rep["blockers"], "image_sha256": rep["image_sha256"],

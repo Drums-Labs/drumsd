@@ -342,6 +342,25 @@ def run_login(spec, envs, ops, u):
     return env
 
 
+def http_probe(url, timeout_s, sleep=time.sleep, clock=time.monotonic):
+    """GET `url` (a loopback address of the slot) until it answers with a status below 500. Returns the status."""
+    import urllib.error
+    import urllib.request
+    deadline, last = clock() + timeout_s, None
+    while clock() < deadline:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return e.code
+            last = "HTTP %d" % e.code
+        except Exception as e:      # noqa: BLE001  (connection refused while the service starts)
+            last = "%s: %s" % (type(e).__name__, e)
+        sleep(0.5)
+    raise RuntimeError("%s did not answer within %ss (last: %s)" % (url, timeout_s, last))
+
+
 def start_services(payload, ops):
     """Start the services in order from the plan. Any failure (any exception) stops everything already started first.
     A spec with `kind` env/login is a step run to completion that makes a named environment; a service spec names the
@@ -360,6 +379,17 @@ def start_services(payload, ops):
                     ops.event("FAILED %s: %s" % (spec["name"], e))
                     raise RuntimeError("step %s failed: %s" % (spec["name"], e))
                 ops.event("done %s (%d variables)" % (spec["name"], len(out)))
+                continue
+            if spec.get("kind") == "probe":
+                # a readiness check of the image's own service (profile oci): the slot is not provisioned before it answers
+                try:
+                    code = http_probe(spec["http"], spec.get("timeout_s", 180))
+                except RuntimeError as e:
+                    ops.event("NOT READY %s: %s" % (spec["name"], e))
+                    if spec.get("critical"):
+                        raise RuntimeError("probe %s failed: %s" % (spec["name"], e))
+                    continue
+                ops.event("ready %s (%s answered %s)" % (spec["name"], spec["http"], code))
                 continue
             for path, mode in (spec.get("mkdirs") or {}).items():
                 ops.prepare_dir(path, mode)
