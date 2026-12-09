@@ -124,7 +124,7 @@ Docker on a c8i.24xlarge (96 vCPU).
 | idle memory per desktop | about 79 MiB (cgroup) | n/a |
 
 The task time is bounded by the grader container, which runs on local Docker in both cases (its `pack` step takes
-about 17.5 s). The desktop's own steps take about 3 s on Drums, against about 18 s on Docker.
+about 17.5 s). Of the desktop's own steps, the deploy (`env`) takes 0.6 s on Drums against 4.4 s on Docker.
 
 ## When an image does not checkpoint
 
