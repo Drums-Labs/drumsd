@@ -8,6 +8,17 @@ that drumsd and the SDKs use, served from inside the slot by the IMAGE's own pyt
 `docker exec`). --token-env: every route but /platform and /healthz needs `Authorization: Bearer <token>`, the token
 taken from that environment variable, which is then removed from the environment commands get.
 
+    python3 -c <this file> --control-proxy LISTEN --upstream PORT --digest-file PATH --upstream-token-env NAME
+
+--control-proxy: instead, a control-token proxy in front of an image's own service on 127.0.0.1:PORT whose
+framework-only routes take a control token fixed when the template was made (an AgentEnv driver reads its token's
+digest from the environment once, at start, so a restored desktop keeps the template's). A request whose bearer token
+hashes to the sha256 in PATH (written into the restored desktop for each deploy, by root) is sent on with the
+template's token (from NAME, which is removed from the environment) in its place; any other request is sent on
+unchanged, so the service keeps its own semantics (its card and MCP answer anyone, its framework routes refuse). With
+no PATH yet, no request carries the template's token. One request per connection (Connection: close), and an Upgrade
+(WebSocket) is piped both ways once its request head is sent. Run as root: PATH's directory is made 0700.
+
 Like the supervisor, its source is passed on the command line: no file is added to the image. Python 3.8+.
 
 Routes (OSWorld's shapes, desktop_env/server/main.py at the pinned commit):
@@ -427,8 +438,127 @@ def has_pyautogui():
         return False
 
 
+def swap_authorization(head, digest, swap):
+    """The request head to send upstream: its Authorization replaced by `swap` when its bearer token's sha256 is
+    `digest` (a non-empty lowercase hex string), hop-by-hop Connection headers dropped and `Connection: close` added
+    unless it is an Upgrade. Returns (head, content_length or None, chunked, upgrade)."""
+    import hashlib
+    import hmac
+    lines = head.split(b"\r\n")
+    out, length, chunked, upgrade = [lines[0]], None, False, False
+    for line in lines[1:]:
+        if not line:
+            continue
+        k, _, v = line.partition(b":")
+        key, val = k.strip().lower(), v.strip()
+        if key == b"authorization":
+            scheme, _, tok = val.partition(b" ")
+            if digest and scheme == b"Bearer" and tok and hmac.compare_digest(hashlib.sha256(tok.strip()).hexdigest(), digest):
+                line = b"Authorization: " + swap
+        elif key == b"connection":
+            if b"upgrade" not in val.lower():
+                continue
+            upgrade = True
+        elif key in (b"keep-alive", b"proxy-connection"):
+            continue
+        elif key == b"content-length":
+            length = int(val)
+        elif key == b"transfer-encoding" and b"chunked" in val.lower():
+            chunked = True
+        out.append(line)
+    if not upgrade:
+        out.append(b"Connection: close")
+    return b"\r\n".join(out) + b"\r\n\r\n", length, chunked, upgrade
+
+
+def control_proxy(listen, upstream, digest_file, token):
+    import asyncio
+    d = os.path.dirname(digest_file)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    swap = b"Bearer " + token.encode()
+
+    def digest():
+        try:
+            with open(digest_file) as f:
+                v = f.read().strip().lower()
+            return v if len(v) == 64 and all(c in "0123456789abcdef" for c in v) else ""
+        except OSError:
+            return ""
+
+    async def pipe(r, w):
+        try:
+            while True:
+                b = await r.read(65536)
+                if not b:
+                    break
+                w.write(b)
+                await w.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                w.close()
+            except Exception:      # noqa: BLE001
+                pass
+
+    async def handle(cr, cw):
+        uw = None
+        try:
+            head = await cr.readuntil(b"\r\n\r\n")
+            out, length, chunked, upgrade = swap_authorization(head[:-4], digest(), swap)
+            ur, uw = await asyncio.open_connection("127.0.0.1", upstream)
+            uw.write(out)
+            if upgrade:
+                await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+                return
+            if length:
+                uw.write(await cr.readexactly(length))
+            elif chunked:
+                while True:
+                    line = await cr.readline()
+                    uw.write(line)
+                    if int(line.split(b";")[0].strip() or b"0", 16) == 0:
+                        while True:
+                            t = await cr.readline()
+                            uw.write(t)
+                            if t in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    uw.write(await cr.readexactly(int(line.split(b";")[0].strip(), 16) + 2))
+            await uw.drain()
+            await pipe(ur, cw)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            for w in (cw, uw):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:      # noqa: BLE001
+                        pass
+
+    async def serve():
+        srv = await asyncio.start_server(handle, "0.0.0.0", listen, limit=1 << 16)
+        sys.stderr.write("drums-guest-shim control proxy on :%d -> 127.0.0.1:%d\n" % (listen, upstream))
+        sys.stderr.flush()
+        async with srv:
+            await srv.serve_forever()
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    asyncio.run(serve())
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--control-proxy" in argv:
+        name = argv[argv.index("--upstream-token-env") + 1]
+        token = os.environ.pop(name, "")
+        if not token:
+            sys.stderr.write("drums-guest-shim: --upstream-token-env %s is empty: refusing to serve\n" % name)
+            sys.exit(2)
+        return control_proxy(int(argv[argv.index("--control-proxy") + 1]), int(argv[argv.index("--upstream") + 1]),
+                             argv[argv.index("--digest-file") + 1], token)
     port = int(argv[argv.index("--port") + 1]) if "--port" in argv else 5000
     display = argv[argv.index("--display") + 1] if "--display" in argv else os.environ.get("DISPLAY", ":0")
     State.env = dict(os.environ, DISPLAY=display)

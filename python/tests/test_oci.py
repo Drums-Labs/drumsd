@@ -1,6 +1,7 @@
 """Bring-your-own image (profile `oci`): layer flattening, the root-confined resolver, the service plan and the guest
 shim's PNG encoder. Stdlib + pytest; the flattening tests need lchown (run as root on Linux, skipped otherwise)."""
 
+import hashlib
 import io
 import json
 import os
@@ -180,3 +181,122 @@ def test_shim_multipart_parser():
             b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n\r\nDATA\r\n--B--\r\n")
     f = guest_shim.parse_multipart(body, "multipart/form-data; boundary=B")
     assert f["file_path"] == b"/tmp/x" and f["file"] == b"DATA"
+
+
+CP = {"listen": 18766, "upstream": 18765, "token": "c" * 43}
+
+
+def test_control_proxy_service_and_template_digest():
+    p = _plan(control_proxy=dict(CP))
+    specs = tree.services_plan(p)
+    cp = [s for s in specs if s["name"] == "control-proxy"][0]
+    assert cp["user"] == "root" and cp["env_extra"] == {tree.CONTROL_TOKEN_ENV: "c" * 43}
+    assert "c" * 43 not in " ".join(cp["argv"]) and cp["wait"]["tcp"] == ["127.0.0.1", 18766]
+    assert cp["argv"][cp["argv"].index("--digest-file") + 1] == tree.CONTROL_DIGEST_FILE
+    env = tree.payload_envs(p)["oci"]
+    assert env["AGENTENV_CONTROL_TOKEN_SHA256"] == hashlib.sha256(b"c" * 43).hexdigest()
+    assert tree.CONTROL_TOKEN_ENV not in env
+    for bad in ({"listen": 5000}, {"upstream": 5001}, {"listen": 18765}, {"token": "x"}):
+        with pytest.raises(PlanError, match="control_proxy"):
+            tree.services_plan(_plan(control_proxy=dict(CP, **bad)))
+
+
+def test_swap_authorization_only_for_the_deploys_token():
+    d = hashlib.sha256(b"deploy").hexdigest()
+    head = b"POST /agentenv HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer deploy\r\nConnection: keep-alive\r\nContent-Length: 2"
+    out, n, chunked, up = guest_shim.swap_authorization(head, d, b"Bearer TEMPLATE")
+    assert b"Authorization: Bearer TEMPLATE" in out and b"keep-alive" not in out and out.endswith(b"Connection: close\r\n\r\n")
+    assert (n, chunked, up) == (2, False, False)
+    for h, dg in ((head.replace(b"deploy", b"other"), d), (head, "")):     # wrong token, or no digest written yet
+        out, *_ = guest_shim.swap_authorization(h, dg, b"Bearer TEMPLATE")
+        assert b"TEMPLATE" not in out
+    ws = b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer deploy"
+    out, n, chunked, up = guest_shim.swap_authorization(ws, d, b"Bearer TEMPLATE")
+    assert up and b"Connection: close" not in out and b"TEMPLATE" in out
+
+
+def test_control_proxy_end_to_end(tmp_path):
+    import http.server
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    import urllib.request
+
+    class Echo(http.server.BaseHTTPRequestHandler):
+        def _go(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            out = json.dumps({"auth": self.headers.get("Authorization"), "body": body.decode()}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+        do_GET = do_POST = _go
+
+        def log_message(self, *a):
+            pass
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    listen = s.getsockname()[1]
+    s.close()
+    digest = tmp_path / "ctl" / "sha256"
+    src = open(guest_shim.__file__).read()
+    proc = subprocess.Popen([sys.executable, "-c", src, "--control-proxy", str(listen), "--upstream", str(up.server_address[1]),
+                             "--digest-file", str(digest), "--upstream-token-env", "TOK"], env=dict(os.environ, TOK="T" * 40))
+    try:
+        def call(tok=None, body=b"hi"):
+            h = {"Authorization": f"Bearer {tok}"} if tok else {}
+            for _ in range(100):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{listen}/x", data=body, headers=h), timeout=5) as r:
+                        return json.loads(r.read())
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("proxy never answered")
+        assert call("deploy") == {"auth": "Bearer deploy", "body": "hi"}          # no digest yet: passed on unchanged
+        assert oct(os.stat(digest.parent).st_mode & 0o777) == "0o700"
+        digest.write_text(hashlib.sha256(b"deploy").hexdigest())
+        assert call("deploy")["auth"] == "Bearer " + "T" * 40
+        assert call("guess")["auth"] == "Bearer guess" and call()["auth"] is None
+    finally:
+        proc.terminate()
+        proc.wait(5)
+        up.shutdown()
+
+
+def test_control_redirect_sends_non_root_local_calls_to_the_proxy():
+    rules = tree.control_redirect_nft(CP)
+    assert "meta skuid != 0 fib daddr type local tcp dport 18765 redirect to :18766;" in rules
+    assert "type nat hook output" in rules
+
+
+def test_supervisor_http_probe_reads_a_status_over_a_plain_socket():
+    import http.server
+    import threading
+    from sharedos_rootfs import supervisor
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path == "/missing" else 200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        assert supervisor.http_probe(base + "/.well-known/agent-env.json", 5) == 200
+        assert supervisor.http_probe(base + "/missing", 5) == 404         # answered: the service is up
+    finally:
+        srv.shutdown()
+    t = [0.0]
+    with pytest.raises(RuntimeError, match="did not answer"):
+        supervisor.http_probe("http://127.0.0.1:1/x", 2, sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0],
+                              get=lambda u: 503)
+    with pytest.raises(ValueError):
+        supervisor.http_status("http://10.0.0.1:80/")

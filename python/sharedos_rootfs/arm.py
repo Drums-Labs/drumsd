@@ -37,7 +37,9 @@ PROFILES = ("gnome_x11", "display_only", "oci")
 # "timeout_s": N}]); how long its start may take to bring X up (`display_timeout_s`); the hostname of its desktops
 # (`hostname`); an optional root exec channel, `docker exec` for a harness (`root_exec_port`, guarded by the bearer
 # token in `root_exec_token_file`, a root-only host file). The guest port's shim always answers as the desktop user.
-OCI_CONFIG_KEYS = ("env", "ready", "display_timeout_s", "hostname", "root_exec_port", "root_exec_token_file")
+# `control_proxy` {listen, upstream, token_file}: the image's service on `upstream` takes a control token fixed in the
+# template (its digest in the start's environment), and a root proxy on `listen` swaps a deploy's token for it.
+OCI_CONFIG_KEYS = ("env", "ready", "display_timeout_s", "hostname", "root_exec_port", "root_exec_token_file", "control_proxy")
 TOOLS = ("criu", "unshare", "nsenter", "setsid", "systemd-run")
 HEAVY = ("upper", "upper.snap", "work", "merged", "images")
 
@@ -136,6 +138,7 @@ def build_plan(cfg: dict, slot: int, inspection: dict = None) -> dict:
         oci = {"argv": o["argv"], "env": o["env"], "extra_env": dict(oc.get("env") or {}), "user": o["user"],
                "working_dir": o["working_dir"], "display": o["display"],
                "root_exec_port": oc.get("root_exec_port"), "root_exec_token": _root_token(oc),
+               "control_proxy": _control_proxy(oc.get("control_proxy")),
                "ready": list(oc.get("ready") or []), "display_timeout_s": oc.get("display_timeout_s"),
                "hostname": oc.get("hostname") or insp["hostname"]["etc_hostname"] or "drums-desktop",
                "etc_hosts_has_localhost": o["etc_hosts_has_localhost"]}
@@ -154,6 +157,14 @@ def build_plan(cfg: dict, slot: int, inspection: dict = None) -> dict:
             "server": {"argv": argv, "cwd": cwd, "env": env},
             # the per-env memory/CPU view (drumsd procview): None = the slot reads the host's files (as before)
             "procview": ({"dir": cfg["procview_dir"], "files": dict(cr_procview_files())} if cfg.get("procview_dir") else None)}
+
+
+def _control_proxy(cp):
+    if cp is None:
+        return None
+    if not (isinstance(cp, dict) and set(cp) == {"listen", "upstream", "token_file"}):
+        raise ArmError(f"config.oci.control_proxy must be {{listen, upstream, token_file}}, got {cp!r}")
+    return {"listen": cp["listen"], "upstream": cp["upstream"], "token": _root_token({"root_exec_token_file": cp["token_file"]})}
 
 
 def _root_token(oc: dict):

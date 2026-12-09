@@ -81,6 +81,18 @@ def prepare(a):
             os.write(fd, secrets.token_urlsafe(32).encode())
             os.close(fd)
         oci.update(root_exec_port=a.root_exec_port, root_exec_token_file=tok_file)
+    if a.control_proxy:
+        listen, upstream = (int(x) for x in a.control_proxy.split(":"))
+        tok_file = "/etc/drums/byo-control.token"
+        if not os.path.exists(tok_file):
+            fd = os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, secrets.token_urlsafe(32).encode())
+            os.close(fd)
+        oci["control_proxy"] = {"listen": listen, "upstream": upstream, "token_file": tok_file}
+        # only the proxy is forwarded: the image's own port is reachable inside the desktop alone
+        a.extra_port = [listen if p == upstream else p for p in a.extra_port]
+        if listen not in a.extra_port:
+            a.extra_port.append(listen)
     rc = {**{k: old_rc[k] for k in ("state_dir", "vcpus", "memory_mib", "service_base_port", "guest_service_port")
              if k in old_rc},
           "lower": a.mount, "inspection": insp, "image_sha256": sha, "screen": a.screen, "profile": "oci", "oci": oci,
@@ -105,7 +117,7 @@ def prepare(a):
 
 AGENTENV_READY = r'''
 import json, sys, urllib.request
-base = "http://127.0.0.1:%d"
+base, token = "http://127.0.0.1:%d", %r
 card = json.load(urllib.request.urlopen(base + "/.well-known/agent-env.json", timeout=5))
 ext = [e for e in card.get("capabilities", {}).get("extensions", []) if e.get("uri") == "urn:agentenv:computer-ready/v1"]
 if not ext:
@@ -114,8 +126,8 @@ p = ext[0].get("params") or {}
 m = (p.get("methods") or {}).get("status") or {}
 url = base + (m.get("endpoint") or p.get("endpoint") or "")
 verb = (m.get("method") or "POST").upper()
-req = urllib.request.Request(url, method=verb, data=None if verb == "GET" else b"{}",
-                             headers={"Content-Type": "application/json"})
+h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})}
+req = urllib.request.Request(url, method=verb, data=None if verb == "GET" else b"{}", headers=h)
 print(urllib.request.urlopen(req, timeout=10).read().decode())
 '''
 
@@ -147,11 +159,24 @@ def template(a):
     run_py("sharedos_rootfs.candidate", "provision", "--slot", str(a.slot), env=venv, py_src=dcfg["py_src"])
     step("provision_cold", t0)     # the image's start, the shim and the template's probes, all ready
     t1 = time.monotonic()
+    cp = rc["oci"].get("control_proxy")
+    probe_tok, digest_host = None, None
+    if a.agentenv_ready and cp:
+        # through the control proxy, with a throwaway token whose digest is written into the slot's upper layer for the
+        # check and removed before the snapshot: no valid token is ever captured
+        import hashlib
+        probe_tok = secrets.token_urlsafe(32)
+        digest_host = os.path.join(rc["state_dir"], f"slot{a.slot}", "upper", "run", "drums-control", "sha256")
+        while not os.path.isdir(os.path.dirname(digest_host)) and time.monotonic() - t1 < 60:
+            time.sleep(0.2)
+        with open(digest_host, "w") as f:
+            f.write(hashlib.sha256(probe_tok.encode()).hexdigest())
+        a.agentenv_ready = cp["listen"]
     if a.agentenv_ready:
         last = None
         while time.monotonic() - t1 < 300:
             r = http(f"http://127.0.0.1:{port}/execute", "POST",
-                     {"command": ["python3", "-c", AGENTENV_READY % a.agentenv_ready], "shell": False}, timeout=30)
+                     {"command": ["python3", "-c", AGENTENV_READY % (a.agentenv_ready, probe_tok)], "shell": False}, timeout=30)
             last = (r.get("output") or r.get("error") or "").strip()
             try:
                 if json.loads(last.splitlines()[-1]).get("ready"):
@@ -162,6 +187,8 @@ def template(a):
         else:
             raise RuntimeError(f"AgentEnv computer-ready never said ready: {last[-600:]}")
         step("agentenv_ready", t1, status=last[-400:])
+    if digest_host:
+        os.unlink(digest_host)
     out["cold_start_s"] = round(time.monotonic() - t0, 3)
     time.sleep(a.settle_s)
     t0 = time.monotonic()
@@ -200,6 +227,8 @@ def main():
     p.add_argument("--ready-http", action="append", default=[])
     p.add_argument("--root-exec-port", type=int)
     p.add_argument("--extra-port", type=int, action="append", default=[])
+    p.add_argument("--control-proxy", help="LISTEN:UPSTREAM: the image's service on UPSTREAM takes the template's control "
+                                           "token; a root proxy on LISTEN (forwarded instead) admits each deploy's own")
     t = sub.add_parser("template")
     t.add_argument("--id", required=True)
     t.add_argument("--slot", type=int, required=True)

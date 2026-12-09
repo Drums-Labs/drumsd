@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -211,6 +212,9 @@ def _check_identity(plan: dict) -> None:
 
 SHIM_PLACEHOLDER = "@@drums-guest-shim-source@@"
 ROOT_TOKEN_ENV = "DRUMS_ROOT_EXEC_TOKEN"
+CONTROL_TOKEN_ENV = "DRUMS_UPSTREAM_CONTROL_TOKEN"
+CONTROL_DIGEST_FILE = "/run/drums-control/sha256"     # a deploy's control token digest, written by root after restore
+TOKEN_RE = r"[A-Za-z0-9_-]{32,128}"
 # Docker's /etc/hosts for a container with no network of its own: what a bring-your-own image gets when it ships none
 DEFAULT_HOSTS = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
 
@@ -229,7 +233,24 @@ def oci_env(plan: dict) -> dict:
     env["GODEBUG"] = ",".join(godebug + ["multipathtcp=0"])
     if o.get("hostname"):
         env.setdefault("HOSTNAME", o["hostname"])
+    if o.get("control_proxy"):
+        # The image's service guards its framework routes with the TEMPLATE's control token (fixed here, at its start);
+        # the control proxy (oci_services) admits a deploy's own token in its place.
+        env["AGENTENV_CONTROL_TOKEN_SHA256"] = hashlib.sha256(o["control_proxy"]["token"].encode()).hexdigest()
+        env.pop("AGENTENV_CONTROL_TOKEN", None)
     return env
+
+
+def control_redirect_nft(cp: dict) -> str:
+    """Inside the desktop too, only the control proxy reaches the image's service: a connection to it on any local
+    address from a process other than root (the proxy) goes to the proxy instead. Code an agent or a task runs in the
+    desktop then calls the service with the deploy's token, exactly as from outside."""
+    return ("table inet drums_ctl {\n"
+            "  chain out {\n"
+            "    type nat hook output priority -100; policy accept;\n"
+            f"    meta skuid != 0 fib daddr type local tcp dport {int(cp['upstream'])} redirect to :{int(cp['listen'])};\n"
+            "  }\n"
+            "}\n")
 
 
 def oci_services(plan: dict) -> list:
@@ -270,12 +291,25 @@ def oci_services(plan: dict) -> list:
         if not (isinstance(rport, int) and not isinstance(rport, bool) and 1024 <= rport <= 65535
                 and rport != plan["guest_service_port"]):
             raise PlanError(f"oci.root_exec_port {rport!r} must be a port 1024-65535 other than the guest port")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", str(o.get("root_exec_token") or "")):
+        if not re.fullmatch(TOKEN_RE, str(o.get("root_exec_token") or "")):
             raise PlanError("oci.root_exec_port needs a root exec token of 32-128 URL-safe characters (oci.root_exec_token_file)")
         specs.append({"name": "root-exec", "argv": [python, "-c", SHIM_PLACEHOLDER, "--port", str(rport), "--display", display,
                                                     "--cwd", o.get("working_dir") or "/", "--token-env", ROOT_TOKEN_ENV],
                       "env": "oci", "env_extra": {ROOT_TOKEN_ENV: o["root_exec_token"]}, "user": "root",
                       "wait": {"tcp": ["127.0.0.1", rport], "timeout_s": 60}, "critical": True})
+    cp = o.get("control_proxy")
+    if cp:
+        ports = [cp.get("listen"), cp.get("upstream")]
+        if not all(isinstance(x, int) and not isinstance(x, bool) and 1024 <= x <= 65535 for x in ports) \
+                or len({*ports, plan["guest_service_port"], rport}) != 3 + (rport is not None):
+            raise PlanError(f"oci.control_proxy listen/upstream {ports} must be distinct ports 1024-65535, not the guest or root exec port")
+        if not re.fullmatch(TOKEN_RE, str(cp.get("token") or "")):
+            raise PlanError("oci.control_proxy needs a token of 32-128 URL-safe characters (token_file)")
+        specs.append({"name": "control-proxy", "argv": [python, "-c", SHIM_PLACEHOLDER, "--control-proxy", str(cp["listen"]),
+                                                        "--upstream", str(cp["upstream"]), "--digest-file", CONTROL_DIGEST_FILE,
+                                                        "--upstream-token-env", CONTROL_TOKEN_ENV],
+                      "cwd": "/", "env": "oci", "env_extra": {CONTROL_TOKEN_ENV: cp["token"]}, "user": "root",
+                      "wait": {"tcp": ["127.0.0.1", cp["listen"]], "timeout_s": 60}, "critical": True})
     for i, pr in enumerate(o.get("ready") or []):
         url = pr.get("http") if isinstance(pr, dict) else None
         if not (isinstance(url, str) and re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/\S*", url)):
@@ -539,6 +573,9 @@ class Ops:
         from . import harden
         harden.apply_runtime_hardening()
 
+    def apply_nft(self, ruleset: str):
+        subprocess.run(("nft", "-f", "-"), input=ruleset.encode(), check=True)
+
     def apply_metadata_firewall(self):
         """Drop slot egress to the metadata endpoint and host-local ranges inside the slot's net namespace."""
         from . import harden
@@ -594,6 +631,9 @@ def bring_up(plan: dict, ops: Ops, marker: str = "?", getpid=os.getpid) -> None:
                         "CRIU would refuse to dump it")
     # The firewall first: nft is exec'd, and an exec after the bounding-set drop has no CAP_NET_ADMIN (it is not in the allowlist, so
     # nothing in the slot can ever change these rules); loaded here it is in place before any service exists.
+    cp = (plan.get("oci") or {}).get("control_proxy") if plan["profile"] == "oci" else None
+    if cp:
+        ops.apply_nft(control_redirect_nft(cp))     # before the bounding-set drop, like the firewall: fixed for the slot
     if plan.get("harden", True):           # absent = hardened; false only with the trusted-only opt-out (harden.enabled)
         ops.apply_metadata_firewall()      # block metadata/host-local egress in the slot's own net namespace
         ops.harden_runtime()               # no_new_privs + cap bounding-set drop + seccomp, before any mount

@@ -342,19 +342,40 @@ def run_login(spec, envs, ops, u):
     return env
 
 
-def http_probe(url, timeout_s, sleep=time.sleep, clock=time.monotonic):
+def http_status(url, timeout=5.0):
+    """One HTTP/1.0 GET of `url` (http://127.0.0.1:PORT/PATH, checked by the plan) over a plain socket: its status."""
+    m = re.match(r"http://(127\.0\.0\.1):(\d{1,5})(/\S*)$", url)
+    if not m:
+        raise ValueError("not a loopback http URL: %r" % url)
+    # a numeric AF_INET connect, as tcp_probe: no resolver and no codec lookup (neither works after the chroot)
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        c.settimeout(timeout)
+        c.connect((m.group(1).encode("ascii"), int(m.group(2))))
+        c.sendall(("GET %s HTTP/1.0\r\nHost: %s:%s\r\nConnection: close\r\n\r\n" % (m.group(3), m.group(1), m.group(2))).encode("ascii"))
+        head = b""
+        while b"\r\n" not in head:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+    finally:
+        c.close()
+    parts = head.split(b"\r\n", 1)[0].split()
+    if len(parts) < 2 or not parts[0].startswith(b"HTTP/") or not parts[1].isdigit():
+        raise ValueError("no HTTP status line from %s: %r" % (url, head[:80]))
+    return int(parts[1])
+
+
+def http_probe(url, timeout_s, sleep=time.sleep, clock=time.monotonic, get=http_status):
     """GET `url` (a loopback address of the slot) until it answers with a status below 500. Returns the status."""
-    import urllib.error
-    import urllib.request
     deadline, last = clock() + timeout_s, None
     while clock() < deadline:
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5) as r:
-                return r.status
-        except urllib.error.HTTPError as e:
-            if e.code < 500:
-                return e.code
-            last = "HTTP %d" % e.code
+            code = get(url)
+            if code < 500:
+                return code
+            last = "HTTP %d" % code
         except Exception as e:      # noqa: BLE001  (connection refused while the service starts)
             last = "%s: %s" % (type(e).__name__, e)
         sleep(0.5)
