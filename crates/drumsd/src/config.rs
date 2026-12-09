@@ -179,7 +179,7 @@ pub struct Config {
     /// records (summaries and full) beyond it. Setting it is an explicit cap, so it may delete failure records.
     #[serde(default)]
     pub forgotten_max_gib: Option<f64>,
-    /// What is kept of a destroyed env, and the per-class caps (see the README, "Retention of destroyed-env records").
+    /// What is kept of a destroyed env, and the per-class caps (see docs/architecture.md, "Retention of destroyed-env records").
     #[serde(default)]
     pub retention: RetentionConfig,
     /// Health warns when `forgotten_dir` holds more than this (default 50 GiB).

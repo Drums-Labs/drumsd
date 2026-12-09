@@ -27,7 +27,7 @@ pub struct LimitError {
 impl LimitError {
     pub fn message(&self) -> String {
         format!(
-            "{} is {} {}; the step-argument limit is {} {} (docs: README, API, step-argument limit; write larger files in chunks)",
+            "{} is {} {}; the step-argument limit is {} {} (docs/api.md, step-argument limit; write larger files in chunks)",
             self.field, self.length, self.unit, self.limit, self.unit
         )
     }

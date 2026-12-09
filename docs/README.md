@@ -31,6 +31,8 @@ valid: restored correctly, isolated, never quarantined.
 | `verifiers/drums_t6.py` | the task factory's lab verifier (sha256 in `install/lock.json`) |
 | `docs/procview.md` | the opt-in per-env memory/CPU view (`--procview`) |
 | `docs/lifecycle.md` | env states, leases, cleanup, fork states, records, reboots, metrics windows |
+| `docs/configuration.md` | every field of `drumsd.json`, with its default |
+| `docs/api.md` | the HTTP routes and the step-argument limit |
 | `examples/` | `rl_loop.py` (a minimal leak-free loop), `fork_and_verify.py`, `concurrency.py` |
 | `api/openapi.json` | the HTTP API (also served at `GET /openapi.json`) |
 | `sdk/` | the Python SDK wheel (standard library only; the same package is `drums-sdk` on PyPI) |
