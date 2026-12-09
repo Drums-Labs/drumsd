@@ -106,7 +106,14 @@ def prepare(a):
     os.rename(a.drumsd_config, f"{a.drumsd_config}.pre-byo-{int(time.time())}")
     dcfg.update(lower=a.mount, image_sha256=sha, py_config=a.rootfs_config, py_src=a.py_src)
     ports = [p for p in ([a.root_exec_port] if a.root_exec_port else []) + a.extra_port]
-    bases = [dcfg["port_base"] + 5000 * (k + 1) for k in range(len(ports))]
+    # bases 2500 apart from the guest port's (the installer's 27500, 30000, ...), all below the kernel's ephemeral
+    # range (32768 up by default): a forwarded port there can collide with an outgoing connection's ("bind: in use")
+    top = dcfg.get("slot_range", [100, 2000])[1]
+    bases = [dcfg["port_base"] + 2500 * (k + 1) for k in range(len(ports))]
+    lo_eph = int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0])
+    if bases and bases[-1] + top >= lo_eph:
+        raise SystemExit(f"{len(ports)} extra ports from {dcfg['port_base']} with slots up to {top} reach the ephemeral "
+                         f"port range ({lo_eph}+): lower port_base, slot_range or the number of extra ports")
     dcfg["extra_ports"] = [[b, p] for b, p in zip(bases, ports)]
     with open(a.drumsd_config, "w") as f:
         json.dump(dcfg, f, indent=2)
