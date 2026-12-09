@@ -129,6 +129,7 @@ def test_oci_env_layers_image_env_then_template_env():
     envs = tree.payload_envs(_plan())
     env = envs["oci"]
     assert env["DISPLAY"] == ":99" and env["ENVIRONMENT_NAME"] == "desktop-benchlab" and env["LIBGL_ALWAYS_SOFTWARE"] == "1"
+    assert env["GODEBUG"] == "multipathtcp=0"
     assert envs["oci_user"]["HOME"] == "/home/user" and envs["oci_user"]["USER"] == "user"
     assert tree.ROOT_TOKEN_ENV not in env and tree.ROOT_TOKEN_ENV not in envs["oci_user"]
 

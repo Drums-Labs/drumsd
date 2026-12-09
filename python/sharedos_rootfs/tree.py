@@ -223,6 +223,10 @@ def oci_env(plan: dict) -> dict:
     env.update(o.get("env") or {})
     env.update(o.get("extra_env") or {})
     env.update(DRUMS_ENV)
+    # Go (1.24+) listens with MPTCP by default where the kernel has it, and CRIU cannot dump an MPTCP socket ("inet:
+    # Unsupported proto 262"; CRIU's own advice). Plain TCP on the slot's loopback instead: a recorded difference.
+    godebug = [x for x in env.get("GODEBUG", "").split(",") if x and not x.startswith("multipathtcp=")]
+    env["GODEBUG"] = ",".join(godebug + ["multipathtcp=0"])
     if o.get("hostname"):
         env.setdefault("HOSTNAME", o["hostname"])
     return env

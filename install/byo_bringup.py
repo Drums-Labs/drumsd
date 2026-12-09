@@ -181,7 +181,7 @@ def template(a):
         time.sleep(0.5)
     http(f"{api}/v1/slots/{s['id']}", "DELETE", token=token)
     step("smoke", t0, desktop=s["id"], timings=s.get("timings"), verdict=g["validity"]["verdict"],
-         failed=[x for x in g.get("gates", []) if x.get("status") == "fail"])
+         failed=[x for x in (g.get("gates") or {}).get("gates", []) if x.get("status") != "pass"])
     if g["validity"]["verdict"] != "valid":
         raise SystemExit(f"smoke desktop not valid: {json.dumps(g)[:2000]}")
     return 0

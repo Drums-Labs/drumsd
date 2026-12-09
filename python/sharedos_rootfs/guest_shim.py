@@ -24,8 +24,8 @@ need them do not run on this profile; drumsd's own step, screenshot and exec do.
 
 pyautogui: drumsd's `pyautogui` action runs `python3 -c "import pyautogui; ..."`. When the image's python3 has no
 pyautogui, the shim puts a small compatible module (click, moveTo, dragTo, scroll, write/typewrite, press, hotkey,
-keyDown/keyUp, mouseDown/mouseUp, position, size) on PYTHONPATH for the commands it runs, under /run/drums-guest
-(the slot's own tmpfs or upper layer, never the image). It drives X through xdotool, which must be in the image for
+keyDown/keyUp, mouseDown/mouseUp, position, size) on PYTHONPATH for the commands it runs, under the user's
+/run/user/<uid> (the slot's upper layer, never the image). It drives X through xdotool, which must be in the image for
 those actions; screenshots and exec do not need it.
 """
 
@@ -45,7 +45,6 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
 
 EXEC_TIMEOUT_S = 120
-SHIM_DIR = "/run/drums-guest"
 
 PYAUTOGUI_COMPAT = r'''
 """Drums' pyautogui stand-in for images without pyautogui (xdotool underneath). Not the real library."""
@@ -443,8 +442,10 @@ def main(argv=None):
             sys.exit(2)
     State.x11 = X11(display)
     if not has_pyautogui():
-        d = os.path.join(SHIM_DIR, "py")
-        os.makedirs(d, exist_ok=True)
+        # the user's runtime dir when it has one (the slot makes /run/user/<uid>), else a private dir in /tmp
+        base = "/run/user/%d" % os.getuid()
+        d = os.path.join(base if os.access(base, os.W_OK) else "/tmp/.drums-guest-%d" % os.getuid(), "drums-guest", "py")
+        os.makedirs(d, mode=0o700, exist_ok=True)
         with open(os.path.join(d, "pyautogui.py"), "w") as f:
             f.write(PYAUTOGUI_COMPAT)
         State.env["PYTHONPATH"] = d + ((":" + State.env["PYTHONPATH"]) if State.env.get("PYTHONPATH") else "")
