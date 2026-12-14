@@ -7,6 +7,13 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Reward audit: scope mode `expect_only`.** It checks every side effect against a declared expected set
+  (`docs/reward-audit.md`).
+  - The whole home folder is scanned by default, app state included.
+  - The start state is recorded on the host at the end of each episode's setup. drumsd passes the helper a key per env
+    and process tree.
+  - Any change, creation or deletion outside `expected` is `scope_violation`. No recorded start state is
+    `scope_unchecked`.
 - **Every restore of the image checkpoint starts with the same home folder.** Bring-up dumped the origin a second
   after activating Nautilus. After each restore, Nautilus then finished starting and exited, and GNOME Shell's
   startup timer removed its marker file. Both wrote into the home folder: the file manager's tags folder and the GVfs

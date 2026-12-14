@@ -25,3 +25,25 @@ r.audit["recheck"]        # {"ran": True, "score": 1.0, "agree": True, "seconds"
 - The scope scan is a reward-hacking **signal**, not a security boundary: it runs with the desktop user's rights and
   ignores LibreOffice lock files and `__pycache__`.
 - Metrics: `drumsd_audit_total{trusted}`, `drumsd_audit_flag_total{flag}`.
+
+### Scope mode `expect_only`: every side effect
+
+`evaluator.scope = {"mode": "expect_only", "expected": [globs], "ignore": [globs], "roots": [paths]}` checks every
+change the episode made, not only those under a few task folders. What it covers:
+
+- **Roots.** It scans the whole home folder by default (`roots` defaults to `["~"]`). That includes app state: desktop
+  settings (`~/.config/dconf`), browser profiles, office settings, recent files and the trash.
+- **Start state.** The start state is scanned at the end of the task's setup, on this episode. It is kept on the host
+  in the OSWorld helper's cache directory, keyed by env and process tree, so nothing in the desktop can change it. A
+  restore records a new one. A task can give `manifest` instead.
+- **Violations.** Every file changed, created or deleted since the start that no `expected` glob covers is a
+  violation: `scope_violation`.
+- **No start state.** If no start state was recorded (an older drumsd, or a setup scan that failed), the result is
+  `scope_unchecked`.
+- **Ignored paths.** `~/.cache`, LibreOffice lock files and `__pycache__` are always ignored. A task adds its own
+  `ignore` globs: measured runtime files that its apps rewrite on every run.
+- **`~`** in roots and globs is the desktop user's home.
+- **The reply.** It lists the diff counts (`diff`) and the paths outside the expected set (`changed`, `created`,
+  `deleted`, up to 50 each). It also gives `expected_unchanged`, the expected globs that saw no change. That one is
+  informational: whether the task was done is the checker's call.
+- **`allow`** is accepted as a synonym of `expected`. A scope without `mode` works as before.

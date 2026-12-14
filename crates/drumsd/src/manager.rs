@@ -1378,7 +1378,8 @@ impl Manager {
                         let me = self.clone();
                         // the new tree is not in the slot record yet: provisioning steps of this setup run in it
                         let tree = Some((ok.pid, self.episode_cg(num, ok.leaf)));
-                        let r = tokio::task::spawn_blocking(move || me.osw_on("setup", num, &t, None, tree)).await.map_err(e500)?;
+                        let extra = Some(scope_key(&slot.view.read().unwrap().id, ok.pid));
+                        let r = tokio::task::spawn_blocking(move || me.osw_on("setup", num, &t, extra, tree)).await.map_err(e500)?;
                         let secs = ts.elapsed().as_secs_f64();
                         setup_s = Some(round3(secs));
                         self.account(Some(slot), |l| l.op("task_setup", secs, r.is_ok()));
@@ -3077,11 +3078,14 @@ impl Manager {
         let _g = slot.op.lock().await;
         begin_op(&slot, Op::Step)?;
         self.took_input(&slot);
-        let num = slot.view.read().unwrap().num;
+        let (num, extra) = {
+            let v = slot.view.read().unwrap();
+            (v.num, v.init_pid.map(|p| scope_key(&v.id, p)))
+        };
         let me = self.clone();
         let t = task.clone();
         let ts = Instant::now();
-        let r = tokio::task::spawn_blocking(move || me.osw("setup", num, &t, None)).await.map_err(e500)?;
+        let r = tokio::task::spawn_blocking(move || me.osw("setup", num, &t, extra)).await.map_err(e500)?;
         let secs = ts.elapsed().as_secs_f64();
         self.account(Some(&slot), |l| {
             l.op("task_setup", secs, r.is_ok());
@@ -3148,8 +3152,9 @@ impl Manager {
         };
         let me = self.clone();
         let t = task.clone();
+        let extra = pid.map(|p| scope_key(id, p));
         let r = match &quarantined {
-            None => tokio::task::spawn_blocking(move || me.osw("evaluate", num, &t, None)).await.map_err(e500)?,
+            None => tokio::task::spawn_blocking(move || me.osw("evaluate", num, &t, extra)).await.map_err(e500)?,
             Some(why) => Ok(json!({"skipped": format!("quarantined: {why}")})),
         };
         // an OOM kill since the last step (GIMP was killed while it built the filter the last click opened, then the
@@ -3604,6 +3609,12 @@ impl Manager {
 fn begin_op(slot: &Slot, op: Op) -> Result<SlotState, ApiError> {
     let v = slot.view.read().unwrap();
     v.state.begin(op).map_err(|e| refused(&v, e))
+}
+
+/// What the OSWorld helper keys an episode's recorded start state by (`scope` mode `expect_only`): the env and its
+/// process tree, so a restore (a new tree) records a new start state and nothing carries over between episodes.
+fn scope_key(env_id: &str, init_pid: i32) -> Value {
+    json!({"scope_key": format!("{env_id}-{init_pid}")})
 }
 
 /// The error for an operation the env's state does not allow.
