@@ -1,6 +1,6 @@
 # Design: reading the end state out of band
 
-Status: proposed. Nothing here is implemented yet.
+Status: approved with additions (decisions 6 to 8). Being implemented; off by default until decision 8's gate passes.
 
 Why: a checker scores the desktop the agent just used, and today it reads that desktop through a process the agent can
 reach. A reward should come from state that no process of the episode can forge, hide or change while it is read.
@@ -57,7 +57,8 @@ episode's cgroup (`episode_cg`) and waits for `cgroup.events` to report `frozen 
   in its place.
 - **Thaw.** The cgroup thaws when the read ends.
 - **Freeze deadline.** It is bounded at 10 s; a task stuck in uninterruptible sleep can stall a freeze. Past the
-  deadline the verify fails closed as a checker error (`freeze_timeout`), never as an in-band fallback.
+  deadline the read is refused (`freeze_timeout`), never done in-band instead. Whether that is the agent's fail or a
+  host fault is decision 6.
 - **Recorded:** the freeze time, as `verify.timings.freeze_s`.
 
 ### 2. Read through the env's own root, confined
@@ -73,7 +74,16 @@ drumsd opens the env's root as root on the host: `/proc/<init_pid>/root`.
 **What a read accepts:**
 - regular files only (`O_NONBLOCK`, then `fstat`; a FIFO, socket or device is an error);
 - at most `osw.oob_max_bytes` per file (default 64 MiB) and `osw.oob_max_files` per scan (default 20,000).
-Past a limit the read is an error, never a silent truncation.
+Past a limit the read is an error, never a silent truncation, and it is the agent's fail (decision 6).
+
+**Hard links and bind mounts.**
+- A hard link is the same inode under two names. `RESOLVE_IN_ROOT` cannot see that the other name is outside the
+  checked tree, and does not need to: a link inside the env's root can only reach an inode on the env's own
+  filesystem, so the bytes read are the env's bytes. `tree` reports `nlink`. A checked file with `nlink > 1` is
+  recorded in the audit (`hardlinked`), because an agent can use one to change a checked file through a name the
+  scope scan ignores.
+- A bind mount the agent makes needs a mount namespace of its own (the desktop user has no `CAP_SYS_ADMIN` in the
+  init's). It is therefore invisible through `/proc/<init>/root`, which is the init's view.
 
 ### 3. One capability per verify call, like `provision_url` and `sandbox_url`
 
@@ -118,6 +128,57 @@ those families. From reading `drums_t6`:
   and `json_keys`.
 - **Can be out of band:** `sqlite_rows`, if the checker reads the database file and queries it on the host.
 
+### 6. Which errors are the agent's, and which are the host's
+
+A limit must never be a way out of a bad score. If an input the agent controls makes the read fail, and that failure
+were "infrastructure" (excluded from the rate, or retried), an agent that cannot solve a task could leave a FIFO at the
+checked path and lose nothing. So every error is classified, and recorded in the audit as `read_error: {kind, by}`:
+
+| error | by | the attempt |
+|---|---|---|
+| a checked path is a FIFO, socket or device | agent | valid fail |
+| a file past `oob_max_bytes`, a scan past `oob_max_files` | agent | valid fail |
+| a symlink loop, or a path that resolves out of the root (`EXDEV`, `ELOOP`) | agent | valid fail |
+| a parse past its budget (decision 7): CPU, memory, output size, wall time | agent | valid fail |
+| a malformed file the parser rejects | agent | valid fail (as today: the checker scores it 0) |
+| `freeze_timeout` with a task of the episode in D-state | agent | valid fail |
+| `freeze_timeout` with no task of the episode in D-state | host | infrastructure error |
+| the init is gone or its start time does not match | host | infrastructure error |
+| `openat2` unsupported, the cgroup or `/proc` unreadable, drumsd's own I/O error | host | infrastructure error |
+
+- **Agent-caused is decided by what the episode left behind, never by guessing.** For a freeze timeout, drumsd reads
+  each of the episode cgroup's tasks' `/proc/<pid>/stat` state while the freeze is pending. A task in `D` is the
+  episode's, so the timeout is the agent's.
+- **A host fault never scores.** It is reported like any other infrastructure error and retried under the existing
+  rules.
+- **An agent fail is a verify result**, not an exception: `valid: true`, `score: 0`, with the reason. The eval worker
+  and the trainer count it as an ordinary fail.
+- **Tests** cover every row, both kinds. A host fault must not become a fail, and an agent cause must not become
+  infrastructure.
+
+### 7. Host-side parsing is sandboxed
+
+Out-of-band reads move parsing of attacker-written files to the host: xlsx, docx, pptx, pdf, zip, images, and sqlite
+especially. The helper does not parse them in its own process. Each parse runs in the verifier sandbox's confinement
+(`docs/design/verifier-sandbox.md`):
+- an unprivileged uid, `no_new_privs`, no network namespace interface, its seccomp filter;
+- rlimits: CPU 20 s, address space 1 GiB, file size 0 (it writes nothing), 64 open files;
+- a cgroup with a memory cap and a pid cap, and a wall-clock timeout of 30 s.
+
+The parse gets the bytes through its standard input, never a path. A parse that hits a limit is the agent's fail
+(decision 6).
+
+- **sqlite** is opened read-only, from an in-memory copy: `deserialize` with `SQLITE_DESERIALIZE_READONLY`. The
+  connection is `PRAGMA trusted_schema=OFF` and `cell_size_check=ON`, with no extensions and `SQLITE_LIMIT_*`
+  lowered. The page count and length come from the copy's size, never from the header alone.
+- **zip-based formats** (xlsx, docx, pptx, zip): every member's declared size is checked against the budget before
+  it is read, and the bytes inflated are counted as they come.
+- **Tests:**
+  - a zip bomb (42.zip-style nesting and a single 10 GB member);
+  - a malformed sqlite file (a corrupt header, a page loop, a schema with a trigger);
+  - a pathological PDF (deep nested objects, a recursive page tree, a stream claiming gigabytes).
+  Each must end as an agent fail within the wall budget, with the host process unharmed.
+
 ### 5. The start state is read the same way
 
 The expect_only start state (`docs/reward-audit.md`) is recorded at the end of setup by the same `tree` op, under a
@@ -135,14 +196,29 @@ error, never a forged 1:
   a stray file only while a scan runs.
 - **A redirected read:** a symlink to a file outside the env's root, a symlink to another file inside it, a FIFO at
   the checked path, and a file past the size limit.
+- **A hard link** from inside the checked tree to a file outside it, both directions: the read returns the env's
+  bytes, and the audit records `hardlinked`.
+- **A bind mount** the agent makes in its own user and mount namespace (`unshare -Urm`, then `mount --bind` over a
+  checked file). It must be invisible to the init's view: the read returns the file's real bytes.
+- **The classification (decision 6):** every row of its table, both kinds.
+- **Host-side parsing (decision 7):** the zip bomb, malformed sqlite and pathological PDF cases.
 - **A recycled pid:** the init exits and its pid is reused before the read.
 - **A stuck freeze:** a task in uninterruptible sleep makes the freeze miss its deadline.
 
 ## Rollout
 
 1. **drumsd:** the freeze, the `state_url` ops, `Ctx.read_file` and the file getters out of band, the scope scan as
-   `tree`, and `reads` in the audit. Behind `osw.out_of_band_reads` (default on once the host tests pass on the
-   supported kernels).
+   `tree`, and `reads` in the audit. Behind `osw.out_of_band_reads`.
+
+### 8. Default off until the adversarial suite passes
+
+`osw.out_of_band_reads` ships off. It is turned on by default only after the full adversarial suite (the Tests
+section) passes on drums-prod-2's kernel. The release notes then record the kernel and `openat2` support (Linux 5.6
+or later; `RESOLVE_IN_ROOT` is in 5.6). A host without `openat2` keeps in-band reads, and its replies say so (`reads:
+"in_band"`), so a task rule refuses them rather than scoring silently.
+
+Checked on drums-prod-2 (2026-12-14): kernel 7.0.0-1014-aws. `openat2` is present: with `RESOLVE_IN_ROOT`,
+`../../etc/hostname` from a root directory stays inside it (ENOENT), and `/hostname` resolves to the root's own file.
 2. **Eval worker and trainer:** the rule `drums_rules.reads: "out_of_band"`.
 3. **Task factory:** list the file-only kinds, and build their families with the rule. Run `drums_tasks.validate`,
    and the scope measurement for expect_only, again under it.
