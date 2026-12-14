@@ -7,6 +7,15 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Only merged main is released and installed.**
+  - `make-release.sh` fetches `origin/main` and refuses a commit that is not on it. The drumsd bundle now carries that
+    main as `release-main` next to the release head, and `check-release.py` checks the commit is on it.
+  - `install.sh` refuses a release whose commit is not on its bundled main. The check runs before anything is checked
+    out, so a refused install changes nothing on the host.
+  - Overrides: `make-release.sh --allow-unmerged REASON` marks the release `UNMERGED`, and
+    `install.sh --allow-unmerged-release REASON` installs it. Both are for test machines, and both are announced in the
+    output. The install override is also recorded in `/var/lib/drums/unmerged-release.txt`.
+  - `install/on-main.sh` is the shared check.
 - **Running `install.sh` again keeps the host's config.** It used to rewrite `/etc/drums/drumsd.json` and
   `rootfs-config.json` from its template, so upgrading a tuned host reset its restore permits and price, and pointed
   `lower` back at the bare base image, dropping any image layer. It now keeps every existing setting. Only the keys

@@ -86,7 +86,9 @@ A release is a self-contained tarball that `install.sh` installs on a fresh host
    The installer verifies every one of these; a wrong hash fails the install, it does not warn.
 2. Add the release to `CHANGELOG.md` (what changed, correctness first, then security, then performance, then pins).
    `docs/README.md` becomes the release's README; keep it current.
-3. Commit. `make-release.sh` refuses a tree with uncommitted changes.
+3. Commit and merge to main. `make-release.sh` refuses a tree with uncommitted changes and a commit that is not on
+   `origin/main`, and `install.sh` refuses such a release. `--allow-unmerged REASON` (make-release.sh) and
+   `--allow-unmerged-release REASON` (install.sh) exist for test machines only.
 4. On a machine with the four repositories checked out at (or containing) the pinned commits:
 
    ```
