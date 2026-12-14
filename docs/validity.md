@@ -63,6 +63,14 @@ r.invalid_reasons  # ["no_app_crash: chrome (pid 15003) died of SIGILL; a child 
     from a saved state; a crash the watch could not place or vouch for; an episode with no action; and any other
     failed gate, quarantine or state.
   `valid` stays false either way: the desktop did not stay intact. `invalid_by` only says whose fault that is.
+- **Known defects of the env image: `crash_env_defects`.** Some apps crash on their own whatever the agent does. In
+  `osworld-ubuntu`, Settings dies at launch because the env has no UPower daemon ([#62](https://github.com/Drums-Labs/drumsd/issues/62)).
+  - **The list:** exact process names (the kernel's comm, at most 15 bytes), each with a reason and the link that
+    tracks its fix.
+  - **What a listed crash does:** it is never the agent's (`invalid_by: "host"`), and the episode stays invalid.
+  - **How it is named:** verify's `env_defects` lists each defect's label (`env_defect:<process>`), reason and link,
+    and the audit lists the labels, so a defect is never silently dropped.
+  - **Next to an unlisted crash:** a listed crash next to an unlisted crash the agent caused is still the agent's.
 - A fork or save of an env whose app crashed carries the crash: the saved state is marked, and every env made from it
   starts with `no_app_crash` failed ("made from saved state ... captured after an app crash").
 - **A crash no one can place.** A process that lived less than one census pass and died together with its parent

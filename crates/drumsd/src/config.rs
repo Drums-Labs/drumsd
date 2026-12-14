@@ -145,6 +145,12 @@ pub struct Config {
     /// whose rewards nobody trains on: without it, an env whose app crashed can return a valid reward.
     #[serde(default = "d_true")]
     pub crash_watch: bool,
+    /// Known defects of the env image: an app that crashes on its own whatever the agent does. A crash of one of these
+    /// processes is the host's (`invalid_by: "host"`, labelled `env_defect:<process>`), never the agent's. The episode
+    /// stays invalid. Each entry names the exact process (its kernel comm, at most 15 bytes, no globs), why, and the
+    /// issue or change that tracks the fix. Default: the defects of the installed image (see `default_env_defects`).
+    #[serde(default = "default_env_defects")]
+    pub crash_env_defects: Vec<EnvDefect>,
     /// File holding the API bearer token (generated at install, mode 0600). Every route except `GET /healthz` needs
     /// `Authorization: Bearer <token>`. drumsd refuses to start without one.
     pub token_file: Option<PathBuf>,
@@ -389,6 +395,24 @@ pub struct OswConfig {
 
 pub const DEFAULT_ASSETS_DIR: &str = "/var/lib/drums/assets";
 
+/// A known defect of the env image (`crash_env_defects`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvDefect {
+    /// The exact kernel comm of the process that crashes (truncated by the kernel to 15 bytes).
+    pub process: String,
+    pub reason: String,
+    pub link: String,
+}
+
+/// The installed image's known defects. Remove an entry in the change that fixes it.
+pub fn default_env_defects() -> Vec<EnvDefect> {
+    vec![EnvDefect {
+        process: "gnome-control-c".into(),
+        reason: "Settings dies of SIGSEGV at launch: no UPower daemon on the env's system bus".into(),
+        link: "https://github.com/Drums-Labs/drumsd/issues/62".into(),
+    }]
+}
+
 /// The verifier store and sandbox (docs/design/verifier-sandbox.md). Every field has a default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -471,6 +495,23 @@ impl Config {
         serde_json::from_slice(&b).map_err(|e| format!("{p}: {e}"))
     }
 
+    /// Refuse an env defect that is not an exact process name with a reason and a link.
+    pub fn check_env_defects(&self) -> Result<(), String> {
+        for d in &self.crash_env_defects {
+            let p = &d.process;
+            if p.is_empty() || p.len() > 15 || p.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '/') || c.is_whitespace()) {
+                return Err(format!("crash_env_defects: process {p:?} must be an exact kernel comm (1 to 15 bytes, no globs or spaces)"));
+            }
+            if d.reason.trim().is_empty() {
+                return Err(format!("crash_env_defects: {p}: a reason is required"));
+            }
+            if !d.link.starts_with("https://") {
+                return Err(format!("crash_env_defects: {p}: link must be the https URL of the issue or change that tracks the fix"));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse unsafe exposure: a non-loopback address needs `allow_remote`, and a token is always required.
     pub fn check_listen(&self) -> Result<(), String> {
         let addr: std::net::SocketAddr = self.listen.parse().map_err(|e| format!("listen {:?}: {e}", self.listen))?;
@@ -522,6 +563,27 @@ mod tests {
         assert!(cfg("127.0.0.1:1", false, Some(p.clone())).load_token().is_err());
         std::fs::write(&p, "abcdefghijklmnopqrstuvwxyz0123456789\n").unwrap();
         assert_eq!(cfg("127.0.0.1:1", false, Some(p)).load_token().unwrap(), "abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+
+    #[test]
+    fn env_defects_are_exact_names_with_a_reason_and_a_link() {
+        let mut c = cfg("127.0.0.1:7070", false, None);
+        assert_eq!(c.crash_env_defects, default_env_defects(), "an old config gets the image's known defects");
+        assert!(c.check_env_defects().is_ok());
+        let d = |p: &str, r: &str, l: &str| EnvDefect { process: p.into(), reason: r.into(), link: l.into() };
+        for bad in [
+            d("gnome-*", "r", "https://x"),
+            d("", "r", "https://x"),
+            d("a-name-longer-than-15", "r", "https://x"),
+            d("nautilus", " ", "https://x"),
+            d("nautilus", "r", "http://x"),
+            d("nautilus", "r", ""),
+        ] {
+            c.crash_env_defects = vec![bad.clone()];
+            assert!(c.check_env_defects().is_err(), "{bad:?}");
+        }
+        c.crash_env_defects = vec![];
+        assert!(c.check_env_defects().is_ok(), "an empty list turns the mapping off");
     }
 
     #[test]
