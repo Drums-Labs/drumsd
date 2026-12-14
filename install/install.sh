@@ -4,6 +4,12 @@
 #
 #   sudo ./install.sh [--remote] [--port 7070] [--host-usd-per-hour X] [--state-tmpfs-gib N] [--swap-mib N] [--procview]
 #                     [--trusted-unhardened] [--require-signature] [--regenerate-config]
+#                     [--allow-unmerged-release REASON]
+#
+# Hosts run only releases cut from merged main: the release's drumsd bundle carries main (release-main) and the install
+# stops unless RELEASE_COMMIT is on it (install/on-main.sh). --allow-unmerged-release REASON installs another commit
+# anyway; it is for test machines, never for a production host without the owner's explicit OK, and it is announced in
+# the log and recorded in /var/lib/drums/unmerged-release.txt.
 #
 # Run again on an installed host (an upgrade), it keeps the host's /etc/drums/drumsd.json and rootfs-config.json: their
 # settings (the image layer `lower` points to, restore permits, price, ports) stay, and only the keys that name this
@@ -31,7 +37,7 @@ set -euo pipefail
 
 REL="$(cd "$(dirname "$0")" && pwd)"
 LOCK="$REL/install/lock.json"
-REMOTE=0; PORT=7070; PRICE=""; TMPFS_GIB=""; SWAP_MIB=0; PROCVIEW=0; HARDEN=1; REQSIG=0; REGEN=0
+REMOTE=0; PORT=7070; PRICE=""; TMPFS_GIB=""; SWAP_MIB=0; PROCVIEW=0; HARDEN=1; REQSIG=0; REGEN=0; UNMERGED_OK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --remote) REMOTE=1; shift;;
@@ -44,6 +50,7 @@ while [ $# -gt 0 ]; do
     --trusted-unhardened) HARDEN=0; shift;;  # trusted-only hosts: no user namespace, seccomp, cap drop or metadata firewall
     --require-signature) REQSIG=1; shift;;   # also check the Sigstore bundle (corruption check: the checker comes from this tarball)
     --regenerate-config) REGEN=1; shift;;    # replace an existing drumsd.json and rootfs-config.json (default: keep the host's settings)
+    --allow-unmerged-release) UNMERGED_OK="${2:?--allow-unmerged-release needs a reason}"; shift 2;;  # test machines only; see the header
     -h|--help) sed -n 2,29p "$0"; exit 0;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
@@ -166,10 +173,19 @@ phase kernel $t
 # ------------------------------------------------------------------------------------------------ 3. sources (pinned commits)
 t=$(date +%s)
 mkdir -p "$O/src"
+# merged main only: checked after the bundle is fetched and before the checkout, so a refused release changes nothing
+merged_main_only() { # merged_main_only REPO COMMIT
+  rm -f "$D/unmerged-release.txt"
+  bash "$REL/install/on-main.sh" "$1" "$2" refs/remotes/bundle/release-main && return 0
+  [ -n "$UNMERGED_OK" ] || die "release ${2:0:12} is not on drumsd main: hosts run merged main only. Merge it and cut the release from main."
+  for _ in 1 2 3; do say "WARNING: INSTALLING AN UNMERGED RELEASE $2 (--allow-unmerged-release: $UNMERGED_OK)"; done
+  printf '%s %s\nreason: %s\n' "$(ts)" "$2" "$UNMERGED_OK" > "$D/unmerged-release.txt"
+}
 src() { # src NAME COMMIT
   local n=$1 c=$2 dst="$O/src/$1"
   if [ ! -d "$dst/.git" ]; then git clone -q "$REL/sources/$n.bundle" "$dst" 2>/dev/null || git init -q "$dst"; fi
-  git -C "$dst" fetch -q "$REL/sources/$n.bundle" "+refs/heads/*:refs/remotes/bundle/*" || die "fetch $n bundle"
+  git -C "$dst" fetch -q --prune "$REL/sources/$n.bundle" "+refs/heads/*:refs/remotes/bundle/*" || die "fetch $n bundle"
+  [ "$n" != drumsd ] || merged_main_only "$dst" "$c"
   git -C "$dst" -c advice.detachedHead=false checkout -q --force "$c" || die "$n: commit $c not in its bundle"
   [ "$(git -C "$dst" rev-parse HEAD)" = "$c" ] || die "$n HEAD is not $c"
   git -C "$dst" clean -qfdx -e target
