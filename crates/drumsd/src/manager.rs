@@ -80,6 +80,10 @@ pub struct SlotRecord {
     /// When this episode's restore began (the crash watch judges the episode's tree from then on).
     #[serde(default)]
     pub episode_start_epoch: Option<f64>,
+    /// (episode, epoch) of the first action (`step`) of that episode: the agent's turns begin there. A crash between it
+    /// and the start of verify is the agent's (`invalid_by`).
+    #[serde(default)]
+    pub first_action: Option<(u64, f64)>,
     pub created_epoch: f64,
     pub updated_epoch: f64,
     /// OSWorld task setup runs after every restore of this slot (a slot made from a clean image with a task). False for
@@ -1103,6 +1107,7 @@ impl Manager {
             task,
             ready_epoch: None,
             episode_start_epoch: None,
+            first_action: None,
             created_epoch: now,
             updated_epoch: now,
             task_setup_on_restore: setup_on_restore,
@@ -1936,6 +1941,14 @@ impl Manager {
         self.took_input(&slot);
         let v = slot.view.read().unwrap().clone();
         v.state.begin(Op::Step).map_err(|e| refused(&v, e))?;
+        if v.first_action.map(|(e, _)| e) != Some(v.episode) {
+            let (episode, at) = (v.episode, drumsd_linux::now_epoch());
+            self.put_slot(&slot, |r| {
+                if r.episode == episode {
+                    r.first_action = Some((episode, at));
+                }
+            });
+        }
         let port = v.port;
         let t0 = Instant::now();
         let out = tokio::task::spawn_blocking(move || {
@@ -3171,6 +3184,7 @@ impl Manager {
             SlotState::Quarantined { reason } => Some(reason.clone()),
             _ => None,
         };
+        let verify_start = drumsd_linux::now_epoch();
         let me = self.clone();
         let t = task.clone();
         // the recorded start state (a record from drumsd 0.x before scope_key was kept: the key its setup used)
@@ -3212,9 +3226,10 @@ impl Manager {
         // unattributed crashes the watch did not count against this episode (its tree ran no Chrome then): reported, so a
         // valid verdict next to a crash elsewhere on the host is never silent
         let crash_not_counted = self.crash_judgment(&slot).map(|(_, j)| j.excused).unwrap_or_default();
+        let invalid_by = if valid { None } else { Some(invalid_by(&v, verify_start)) };
         let out = json!({
             "slot": v.id, "episode": v.episode, "task_id": tid, "score": score, "valid": valid,
-            "validity": v.validity, "invalid_reasons": invalid_reasons(&v), "crash_not_counted": crash_not_counted, "checker_skipped": detail.get("skipped"),
+            "validity": v.validity, "invalid_reasons": invalid_reasons(&v), "invalid_by": invalid_by, "crash_not_counted": crash_not_counted, "checker_skipped": detail.get("skipped"),
             "state": v.state.name(), "gates": v.gates, "checker_error": err,
             "checker": {"func": task["evaluator"]["func"], "osworld_commit": detail["osworld_commit"], "seconds": detail["seconds"],
                         "postconfig_ran": detail["postconfig_ran"], "verifier": detail.get("verifier"), "info": detail.get("info"),
@@ -3739,6 +3754,33 @@ pub fn invalid_reasons(r: &SlotRecord) -> Vec<String> {
     out
 }
 
+/// Who an invalid episode's cause belongs to: "agent" or "host".
+///
+/// "agent" only when the one thing wrong is `no_app_crash`, and every crash it names was attributed to this episode's
+/// own tree and happened during the agent's turns: at or after the episode's first action and before verify began.
+/// An app the agent's input crashed is the agent's failure; a client should score it as a failed attempt, never drop
+/// or retry it. Everything else is "host": a crash during restore, setup or the checker, a crash inherited from a saved
+/// state, any crash the watch could not place or vouch for, an episode with no action, and every other failed gate,
+/// quarantine or state.
+pub fn invalid_by(r: &SlotRecord, verify_start: f64) -> &'static str {
+    let Validity::Invalid { gates } = &r.validity else { return "host" };
+    if gates.as_slice() != [Gate::NoAppCrash] || !matches!(r.state, SlotState::Ready) {
+        return "host";
+    }
+    let Some(first) = r.first_action.filter(|(e, _)| *e == r.episode).map(|(_, t)| t) else { return "host" };
+    let Some(d) = r.gates.get(Gate::NoAppCrash).map(|g| &g.detail) else { return "host" };
+    if !d["inherited"].is_null() || d["incomplete"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        return "host";
+    }
+    let crashes = d["crashes"].as_array().cloned().unwrap_or_default();
+    let during_turns = |c: &Value| c["epoch"].as_f64().map(|t| t >= first && t < verify_start).unwrap_or(false);
+    if !crashes.is_empty() && crashes.iter().all(|c| c["cgroup"].is_string() && during_turns(c)) {
+        "agent"
+    } else {
+        "host"
+    }
+}
+
 /// The `no_app_crash` detail in words: what died of what, or why the watch cannot vouch for the episode.
 pub fn app_crash_words(d: &Value) -> String {
     let mut parts: Vec<String> = vec![];
@@ -4180,6 +4222,7 @@ mod tests {
             task: None,
             ready_epoch: None,
             episode_start_epoch: None,
+            first_action: None,
             created_epoch: 0.0,
             updated_epoch: 0.0,
             task_setup_on_restore: false,
@@ -4244,6 +4287,42 @@ mod tests {
         p.gates.push(GateResult::pending(Gate::AliveAfterResume));
         p.validity = p.gates.validity(&required_gates());
         assert_eq!(invalid_reasons(&p), vec!["gate alive_after_resume still pending".to_string()]);
+    }
+
+    #[test]
+    fn an_app_crash_during_the_agents_turns_is_the_agents_and_every_other_cause_the_hosts() {
+        let crash_at = |t: f64| json!({"epoch": t, "tgid": 7, "pid": 7, "comm": "nautilus", "signal_name": "SIGSEGV", "cgroup": "/x/slot"});
+        let with = |detail: Value, first: Option<(u64, f64)>| {
+            let mut r = qrec(SlotState::Ready);
+            r.episode = 3;
+            r.first_action = first;
+            r.gates.push(GateResult::fail(Gate::NoAppCrash, 0.0, detail));
+            r.validity = r.gates.validity(&required_gates());
+            r
+        };
+        let turns = Some((3, 100.0));
+        // between the first action (100) and the start of verify (200): the agent's
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns), 200.0), "agent");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(100.0), crash_at(199.9)], "incomplete": []}), turns), 200.0), "agent");
+        // before the first action (restore, setup), during the checker, or with no action in this episode: the host's
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(99.0)], "incomplete": []}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(200.0)], "incomplete": []}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0), crash_at(250.0)], "incomplete": []}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), None), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), Some((2, 100.0))), 200.0), "host");
+        // a crash the watch could not place or vouch for, or one inherited from a saved state: the host's
+        let unplaced = json!({"epoch": 150.0, "tgid": 7, "comm": "chrome", "signal_name": "SIGSEGV", "cgroup": null});
+        assert_eq!(invalid_by(&with(json!({"crashes": [unplaced], "incomplete": []}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": ["the kernel dropped process events"]}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"inherited": "t", "checkpoint": "s", "crashes": [], "incomplete": []}), turns), 200.0), "host");
+        // another failed gate next to the crash, or a quarantined env: the host's
+        let mut both = with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns);
+        both.gates.push(GateResult::fail(Gate::NoOomKill, 0.0, json!({"oom_kills": 1})));
+        both.validity = both.gates.validity(&required_gates());
+        assert_eq!(invalid_by(&both, 200.0), "host");
+        let mut q = with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns);
+        q.state = SlotState::Quarantined { reason: "client".into() };
+        assert_eq!(invalid_by(&q, 200.0), "host");
     }
 
     #[test]

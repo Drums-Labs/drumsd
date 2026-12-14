@@ -7,6 +7,10 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Verify says whose an invalid episode is: `invalid_by` ("agent" or "host").** An app crash attributed to the
+  episode's tree between its first action and the start of verify is the agent's. It should be scored as a failed
+  attempt, not dropped or retried. Every other cause is the host's. drumsd records each episode's first action time
+  for this (`first_action` in the slot record). See docs/validity.md.
 - **Reward audit, `expect_only`: a fork child keeps its parent's start state.** Before this, an env made from a saved
   state (every fork child) had no recorded start state, so its verify always said `scope_unchecked`. The start state's
   key now travels with the saved state, and envs made from it inherit it. Records written before this still load.

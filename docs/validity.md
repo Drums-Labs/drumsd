@@ -54,6 +54,15 @@ r.invalid_reasons  # ["no_app_crash: chrome (pid 15003) died of SIGILL; a child 
 ```
 
 - It covers the restore, the task setup, every action and the checker's own steps.
+- **Whose crash it is: `invalid_by`.** An invalid verify reply says who its cause belongs to:
+  - **`"agent"`:** the only failed gate is `no_app_crash`, and every crash it names was placed in this episode's own
+    tree. Each one happened during the agent's turns: at or after the episode's first `step`, before verify began.
+    The agent's input crashed an app, so score the attempt as a **failure (reward 0)**, never drop or retry it. If an
+    agent could escape a bad score by crashing the file manager, random input would be rewarded.
+  - **`"host"`:** everything else. That covers a crash during restore, task setup or the checker; a crash inherited
+    from a saved state; a crash the watch could not place or vouch for; an episode with no action; and any other
+    failed gate, quarantine or state.
+  `valid` stays false either way: the desktop did not stay intact. `invalid_by` only says whose fault that is.
 - A fork or save of an env whose app crashed carries the crash: the saved state is marked, and every env made from it
   starts with `no_app_crash` failed ("made from saved state ... captured after an app crash").
 - **A crash no one can place.** A process that lived less than one census pass and died together with its parent
