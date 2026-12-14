@@ -429,11 +429,7 @@ pub struct EnvDefect {
 
 /// The installed image's known defects. Remove an entry in the change that fixes it.
 pub fn default_env_defects() -> Vec<EnvDefect> {
-    vec![EnvDefect {
-        process: "gnome-control-c".into(),
-        reason: "Settings dies of SIGSEGV at launch: no UPower daemon on the env's system bus".into(),
-        link: "https://github.com/Drums-Labs/drumsd/issues/62".into(),
-    }]
+    vec![]
 }
 
 /// The verifier store and sandbox (docs/design/verifier-sandbox.md). Every field has a default.
@@ -592,6 +588,7 @@ mod tests {
     fn env_defects_are_exact_names_with_a_reason_and_a_link() {
         let mut c = cfg("127.0.0.1:7070", false, None);
         assert_eq!(c.crash_env_defects, default_env_defects(), "an old config gets the image's known defects");
+        assert!(c.crash_env_defects.is_empty(), "the image has no known defect: Settings' UPower daemon runs (#62)");
         assert!(c.check_env_defects().is_ok());
         let d = |p: &str, r: &str, l: &str| EnvDefect { process: p.into(), reason: r.into(), link: l.into() };
         for bad in [

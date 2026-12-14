@@ -509,7 +509,7 @@ class TreeTests(unittest.TestCase):
     def test_services_plan_for_the_image_profile(self):
         plan, _ = plan_for()
         specs = tr.services_plan(plan)
-        self.assertEqual([s["name"] for s in specs], ["service-env", "system_dbus", "dbus", "display", "login", "desktop", "xsettings", "mediakeys", "server"])
+        self.assertEqual([s["name"] for s in specs], ["service-env", "system_dbus", "upower", "dbus", "display", "login", "desktop", "xsettings", "mediakeys", "server"])
         by = {s["name"]: s for s in specs}
         self.assertEqual(by["display"]["argv"][:3], ["/usr/bin/Xvfb", ":0", "-screen"])
         self.assertEqual(by["display"]["argv"][4], "1920x1080x24")
@@ -518,7 +518,7 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(by["server"]["wait"]["tcp"], ["127.0.0.1", 5000])
         # GNOME and the login are part of the workload: never tolerated dead; the settings daemons are logged when they exit
         self.assertEqual([s["name"] for s in specs if s["critical"]],
-                         ["service-env", "system_dbus", "dbus", "display", "login", "desktop", "server"])
+                         ["service-env", "system_dbus", "upower", "dbus", "display", "login", "desktop", "server"])
         self.assertEqual([(s["argv"], s["env"]) for s in specs if s.get("component")],
                          [(["/usr/libexec/gsd-xsettings"], "session"), (["/usr/libexec/gsd-media-keys"], "session")])
         self.assertEqual((by["desktop"]["env"], by["server"]["env"]), ("session", "service"))
@@ -533,7 +533,25 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(sysb["wait"], {"path": "/run/dbus/system_bus_socket"})
         self.assertTrue(sysb["critical"])
         self.assertEqual(sysb["env"], "service")                                  # what pid 1 gives a system service
-        self.assertEqual(plan["inspection"]["system_bus"], {"system_conf": True, "messagebus_user": True, "machine_id": True})
+        self.assertEqual(plan["inspection"]["system_bus"], {"system_conf": True, "messagebus_user": True, "machine_id": True,
+                                                               "upowerd": "/usr/libexec/upowerd"})
+
+    def test_gnome_gets_the_images_upower_daemon_on_the_system_bus_as_root(self):
+        plan, _ = plan_for()
+        specs = tr.services_plan(plan)
+        names = [s["name"] for s in specs]
+        self.assertEqual(names.index("upower"), names.index("system_dbus") + 1)     # after its bus, before the shell
+        up = specs[names.index("upower")]
+        self.assertEqual(up["argv"], ["/usr/libexec/upowerd"])                       # the image's own daemon
+        self.assertEqual((up["user"], up["critical"], up["env"]), ("root", True, "service"))
+        self.assertEqual(up["mkdirs"], {"/var/lib/upower": 0o755})
+        # an image without UPower, or an inspection that predates the fact: no daemon, nothing invented
+        plan, _ = plan_for(make_rootfs(tempfile.mkdtemp(), upower=False))
+        self.assertIsNone(plan["inspection"]["system_bus"]["upowerd"])
+        self.assertNotIn("upower", [s["name"] for s in tr.services_plan(plan)])
+        plan, _ = plan_for()
+        del plan["inspection"]["system_bus"]["upowerd"]
+        self.assertNotIn("upower", [s["name"] for s in tr.services_plan(plan)])
 
     def test_gnome_x11_refuses_an_image_without_a_usable_system_bus_configuration(self):
         for kw in ({"system_bus": False},):
@@ -792,7 +810,7 @@ class BringUpTests(unittest.TestCase):
         ops = StageOps()
         tr.bring_up(plan, ops, "M", getpid=lambda: 1)
         pl = ops.payload
-        self.assertEqual([s["name"] for s in pl["specs"]], ["service-env", "system_dbus", "dbus", "display", "login", "desktop", "xsettings", "mediakeys", "server"])
+        self.assertEqual([s["name"] for s in pl["specs"]], ["service-env", "system_dbus", "upower", "dbus", "display", "login", "desktop", "xsettings", "mediakeys", "server"])
         self.assertEqual(set(pl["envs"]), {"session_base", "service_base"})
         self.assertTrue(all("mkdirs" not in s and "write" not in s for s in pl["specs"]))      # done in stage A
         self.assertEqual(pl["user"], {"uid": 1000, "gid": 1000, "groups": [24]})                # the image's own groups, minus sudo
@@ -1071,13 +1089,13 @@ class SupervisorTests(unittest.TestCase):
     def test_services_start_in_plan_order_with_the_image_groups_and_each_is_awaited(self):
         ops = SvOps()
         procs = sv.start_services(sv_payload(), ops)
-        self.assertEqual([e[1] for e in ops.events if e[0] == "spawn"], ["system_dbus", "dbus", "display", "desktop", "xsettings", "mediakeys", "server"])
+        self.assertEqual([e[1] for e in ops.events if e[0] == "spawn"], ["system_dbus", "upower", "dbus", "display", "desktop", "xsettings", "mediakeys", "server"])
         self.assertEqual([e[1] for e in ops.events if e[0] == "spawn"][0:1], ["system_dbus"])
         self.assertEqual({e[4] for e in ops.events if e[0] == "spawn"}, {(27, 24)})
         for e in [e for e in ops.events if e[0] == "spawn"]:
             self.assertLess(ops.events.index(e), ops.events.index(("wait", e[1])))
         self.assertEqual([(p.service, p.critical) for p in procs],
-                         [("system_dbus", True), ("dbus", True), ("display", True), ("desktop", True), ("xsettings", False),
+                         [("system_dbus", True), ("upower", True), ("dbus", True), ("display", True), ("desktop", True), ("xsettings", False),
                           ("mediakeys", False), ("server", True)])
         # the login ran after the display and before the desktop, and the desktop got its environment
         names = [e[1] for e in ops.events if e[0] in ("spawn", "capture")]
@@ -2682,7 +2700,7 @@ class SessionLoginTests(unittest.TestCase):
         with self.assertRaises(tr.PlanError):                               # an image whose login is missing parts: refused
             tr.services_plan(plan)
         plan["inspection"]["login"] = None                                  # no login facts at all (display_only, OCI reference)
-        self.assertEqual([s["name"] for s in tr.services_plan(plan)], ["system_dbus", "dbus", "display", "desktop", "server"])
+        self.assertEqual([s["name"] for s in tr.services_plan(plan)], ["system_dbus", "upower", "dbus", "display", "desktop", "server"])
         self.assertEqual(tr.user_env(plan)["LANG"], "C.UTF-8")
 
     def test_the_server_unit_environment_is_parsed_with_systemd_quoting(self):

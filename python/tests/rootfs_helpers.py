@@ -15,7 +15,7 @@ UNIT = ("[Service]\nUser=user\nWorkingDirectory=/home/user/server\nEnvironment=D
 
 def make_rootfs(root, *, user=True, server=True, second_server=False, pyautogui=True, flask=True, xlib=True, dbus=True,
                 xvfb=True, xorg=False, dummy=False, gnome=True, os_release=True, unit=True, server_src=SERVER_SRC,
-                python3=True, system_bus=True, login=True):
+                python3=True, system_bus=True, login=True, upower=True):
     def w(rel, text=b"", mode=None):
         p = os.path.join(root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -31,6 +31,8 @@ def make_rootfs(root, *, user=True, server=True, second_server=False, pyautogui=
                           ("nautilus", True)):
         if present:
             w(f"usr/bin/{name}", "#!/bin/sh\n", 0o755)
+    if system_bus and upower:
+        w("usr/libexec/upowerd", "#!/bin/sh\n", 0o755)
     if dummy:
         w("usr/lib/xorg/modules/drivers/dummy_drv.so", "x")
     for mod, present in (("pyautogui", pyautogui), ("flask", flask), ("Xlib", xlib)):
