@@ -53,6 +53,8 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+impl std::error::Error for ReadError {}
+
 pub type R<T> = Result<T, ReadError>;
 
 #[derive(Clone, Copy, Debug)]
@@ -450,6 +452,104 @@ pub fn task_states(cg: &Path, proc_root: &Path) -> Vec<(i32, char)> {
     out
 }
 
+/// One env as the target of out-of-band reads: its init (pid and recorded start time) and the cgroup that holds its
+/// running tree. Every op freezes the tree, reads, and thaws it.
+#[derive(Clone, Debug)]
+pub struct Env {
+    pub init_pid: i32,
+    pub init_start_ticks: String,
+    pub cgroup: std::path::PathBuf,
+    pub limits: Limits,
+    pub freeze_deadline: Duration,
+}
+
+impl Env {
+    fn frozen<T>(&self, f: impl FnOnce(&Root) -> R<T>) -> R<(T, f64)> {
+        let guard = freeze(&self.cgroup, self.freeze_deadline)?;
+        let root = Root::of_init(self.init_pid, &self.init_start_ticks)?;
+        let out = f(&root)?;
+        let secs = guard.seconds;
+        drop(guard);
+        Ok((out, secs))
+    }
+
+    /// One request of the helper's state capability: {"op": "stat"|"read"|"list"|"tree", "path", "roots", "ignore"}.
+    /// The reply is {"ok": true, ...} or {"ok": false, "read_error": {kind, by, detail}}.
+    pub fn request(&self, body: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let path = body["path"].as_str().unwrap_or("").to_string();
+        let strs = |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+        let lim = self.limits;
+        let r: R<(serde_json::Value, f64)> = match body["op"].as_str().unwrap_or("") {
+            "stat" => self.frozen(|r| Ok(json!({"stat": r.stat(&path)?}))),
+            "read" => self.frozen(|r| {
+                Ok(match r.read(&path, &lim)? {
+                    Some(b) => json!({"b64": b64(&b)}),
+                    None => json!({"missing": true}),
+                })
+            }),
+            "list" => self.frozen(|r| {
+                Ok(match r.list(&path, &lim)? {
+                    Some(es) => json!({"entries": es.into_iter().map(|(n, k)| json!({"name": n, "kind": k})).collect::<Vec<_>>()}),
+                    None => json!({"missing": true}),
+                })
+            }),
+            "tree" => {
+                let (roots, ignore) = (strs(&body["roots"]), strs(&body["ignore"]));
+                self.frozen(|r| Ok(json!(r.tree(&roots, &ignore, &lim)?)))
+            }
+            other => return json!({"ok": false, "error": format!("unknown op {other:?}")}),
+        };
+        match r {
+            Ok((mut v, secs)) => {
+                v["ok"] = json!(true);
+                v["freeze_s"] = json!((secs * 1000.0).round() / 1000.0);
+                v
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string(), "read_error": e}),
+        }
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A sandboxed checker's desktop when reads are out of band: files from the host under a freeze, commands (in-band,
+/// counted by the broker) through the guest server.
+pub struct OobDesktop {
+    pub env: Env,
+    pub guest: crate::vsandbox::GuestDesktop,
+}
+
+impl crate::vsandbox::Desktop for OobDesktop {
+    fn read_file(&self, path: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+        let lim = self.env.limits;
+        let (data, _) = self.env.frozen(|r| r.read(path, &lim)).map_err(io::Error::other)?;
+        // past the env's per-file limit is the agent's (above); past what is left of the checker's own read budget is not
+        if let Some(d) = &data {
+            if d.len() as u64 > max_bytes {
+                return Err(io::Error::other(format!("{path}: larger than the {max_bytes} bytes left of the read budget")));
+            }
+        }
+        Ok(data)
+    }
+    fn run(&self, command: &serde_json::Value, shell: bool, timeout: Duration) -> io::Result<serde_json::Value> {
+        self.guest.run(command, shell, timeout)
+    }
+    fn out_of_band(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +683,22 @@ mod tests {
         fs::write(pr.path().join("9/stat"), format!("9 (we) ird) {}", f.join(" "))).unwrap();
         assert_eq!(start_ticks(pr.path(), 9).as_deref(), Some("777"));
         assert_eq!(start_ticks(pr.path(), 10), None);
+    }
+
+    #[test]
+    fn b64_is_standard() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn a_read_error_survives_an_io_error() {
+        let e = io::Error::other(ReadError::agent("not_regular", "x"));
+        assert_eq!(crate::vsandbox::read_error(&e).map(|r| (r.kind, r.by)), Some(("not_regular", By::Agent)));
+        assert!(crate::vsandbox::read_error(&io::Error::other("plain")).is_none());
     }
 
     #[test]

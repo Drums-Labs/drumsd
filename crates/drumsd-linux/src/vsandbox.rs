@@ -122,6 +122,15 @@ pub trait Desktop: Send + Sync {
     fn read_file(&self, path: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>>;
     /// Run a command in the desktop as its user: {"returncode", "output", "error"}.
     fn run(&self, command: &Value, shell: bool, timeout: Duration) -> io::Result<Value>;
+    /// True when `read_file` reads the env's files from the host, out of band (docs/design/out-of-band-reads.md).
+    fn out_of_band(&self) -> bool {
+        false
+    }
+}
+
+/// The out-of-band read error inside an io::Error from [`Desktop::read_file`], if it is one.
+pub fn read_error(e: &io::Error) -> Option<&crate::oob::ReadError> {
+    e.get_ref().and_then(|x| x.downcast_ref::<crate::oob::ReadError>())
 }
 
 /// The slot's guest server as a [`Desktop`] (OSWorld's `/file` and `/execute` routes).
@@ -369,7 +378,9 @@ pub fn run(confine: &Confine, spec: &Spec, desktop: &dyn Desktop) -> Value {
     }
     // the broker
     let mut reader = BufReader::with_capacity(1 << 16, stdout);
-    let (mut requests, mut read_bytes) = (0u64, 0u64);
+    let (mut requests, mut read_bytes, mut runs) = (0u64, 0u64, 0u64);
+    // the first read the agent's input made fail: the checker's verdict is then a failure, whatever it returns
+    let mut agent_read_error: Option<crate::oob::ReadError> = None;
     let mut verdict: Option<Value> = None;
     let mut protocol: Option<String> = None;
     loop {
@@ -418,7 +429,15 @@ pub fn run(confine: &Confine, spec: &Spec, desktop: &dyn Desktop) -> Value {
                                 json!({"ok": true, "b64": b64(&data)})
                             }
                             Ok(None) => json!({"ok": true, "missing": true}),
-                            Err(e) => json!({"ok": false, "error": format!("read_file {p}: {e}")}),
+                            Err(e) => match read_error(&e) {
+                                Some(re) => {
+                                    if re.by == crate::oob::By::Agent && agent_read_error.is_none() {
+                                        agent_read_error = Some(re.clone());
+                                    }
+                                    json!({"ok": false, "error": format!("read_file {p}: {re}"), "read_error": re})
+                                }
+                                None => json!({"ok": false, "error": format!("read_file {p}: {e}")}),
+                            },
                         }
                     }
                     _ => json!({"ok": false, "error": "read_file: path must be a string of 1 to 4096 characters"}),
@@ -426,6 +445,7 @@ pub fn run(confine: &Confine, spec: &Spec, desktop: &dyn Desktop) -> Value {
             }
             "run" => {
                 requests += 1;
+                runs += 1;
                 let left = wall.saturating_sub(t0.elapsed());
                 let asked = msg["timeout"].as_f64().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0);
                 let timeout = Duration::from_secs_f64(asked).min(left).max(Duration::from_millis(100));
@@ -487,6 +507,16 @@ pub fn run(confine: &Confine, spec: &Spec, desktop: &dyn Desktop) -> Value {
         error_verdict("protocol", format!("the checker exited without a verdict (exit status {:?}, signal {:?})", code, killed_by))
     };
     v["log"] = json!(log);
+    if let Some(re) = agent_read_error {
+        // the agent's input made a read fail (a FIFO at a checked path, a file past the limit): a failed attempt,
+        // never a checker error the attempt could be dropped or retried for
+        v["score"] = json!(0.0);
+        v["error"] = Value::Null;
+        v["error_class"] = json!("none");
+        v["read_error"] = json!(re);
+    }
+    v["reads"] = json!(if desktop.out_of_band() && runs == 0 { "out_of_band" } else { "in_band" });
+    v["in_band_runs"] = json!(runs);
     finish(v, &spec, t0, mem_peak, requests, read_bytes).tap(|o| {
         if let Some(c) = cpu_used {
             o["cpu_s"] = json!((c * 1000.0).round() / 1000.0);
@@ -955,6 +985,12 @@ mod tests {
     }
     impl Desktop for FakeDesktop {
         fn read_file(&self, path: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+            if path == "/home/user/pipe" {
+                return Err(io::Error::other(crate::oob::ReadError { kind: "not_regular", by: crate::oob::By::Agent, detail: "a fifo".into() }));
+            }
+            if path == "/home/user/host-fault" {
+                return Err(io::Error::other(crate::oob::ReadError { kind: "init_gone", by: crate::oob::By::Host, detail: "gone".into() }));
+            }
             match self.files.get(path) {
                 Some(b) if b.len() as u64 > max => Err(io::Error::other("larger than the read budget")),
                 Some(b) => Ok(Some(b.clone())),
@@ -1016,6 +1052,29 @@ mod tests {
         assert_eq!(v["read_bytes"], 5);
         assert!(v["log"].as_str().unwrap().contains("noise on stdout"), "a print goes to the log, not the protocol: {v}");
         assert_eq!(fake.runs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_read_the_agents_input_broke_is_a_failure_even_if_the_checker_swallows_it() {
+        let Some(_) = python() else { return };
+        let d = tempfile::tempdir().unwrap();
+        // a careless checker: any error reading the file, and it passes
+        let src = "def check(ctx):\n    try:\n        ctx.read_file('/home/user/pipe')\n    except Exception:\n        pass\n    return 1.0\n";
+        let v = run(&Confine::Unconfined, &spec(d.path(), src, "check", json!({})), &desk());
+        assert_eq!((v["score"].as_f64(), v["error_class"].as_str()), (Some(0.0), Some("none")), "{v}");
+        assert_eq!(v["read_error"]["kind"], "not_regular");
+        assert_eq!(v["read_error"]["by"], "agent");
+        assert_eq!(v["reads"], "in_band", "the fake desktop does not read out of band");
+        // a host fault is never a score: the checker that lets it raise is a checker error, as before
+        let src = "def check(ctx):\n    ctx.read_file('/home/user/host-fault')\n    return 1.0\n";
+        let v = run(&Confine::Unconfined, &spec(d.path(), src, "check", json!({})), &desk());
+        assert_eq!(v["score"], Value::Null, "{v}");
+        assert_eq!(v["error_class"], "exception");
+        assert!(v.get("read_error").is_none());
+        // commands are counted: a checker that ran one read in band
+        let src = "def check(ctx):\n    ctx.run(['true'])\n    return 1.0\n";
+        let v = run(&Confine::Unconfined, &spec(d.path(), src, "check", json!({})), &desk());
+        assert_eq!((v["score"].as_f64(), v["in_band_runs"].as_u64()), (Some(1.0), Some(1)));
     }
 
     #[test]

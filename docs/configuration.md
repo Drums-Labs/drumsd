@@ -110,6 +110,10 @@ fields, from [`crates/drumsd/src/config.rs`](../crates/drumsd/src/config.rs). "R
 | `client_password` | `"password"` | sudo password of the image's user (OSWorld's `client_password`), used by trusted provisioning only |
 | `verifiers_dir` | `null` | lab verifiers (`NAME.py`, root-owned); default `/etc/drums/verifiers` ([docs/custom-tasks.md](custom-tasks.md)) |
 | `assets_dir` | `null` | the only host directory a task's `upload_file` step may read; default `/var/lib/drums/assets` |
+| `out_of_band_reads` | `false` | lab verifiers' file reads come from the env's own root, read by drumsd while the episode is frozen ([design/out-of-band-reads.md](design/out-of-band-reads.md)); off until the adversarial host suite passes |
+| `oob_max_bytes` | `67108864` | the most bytes one out-of-band read returns; a bigger file is the agent's failure |
+| `oob_max_files` | `20000` | the most files one out-of-band scan lists; more is the agent's failure |
+| `oob_freeze_s` | `10` | how long the freeze before a read may take; past it the read fails (the agent's if a task of its episode is in uninterruptible sleep, else the host's) |
 
 `verifiers` (uploaded lab verifiers and the sandbox they run in; [docs/design/verifier-sandbox.md](design/verifier-sandbox.md)), every field optional:
 

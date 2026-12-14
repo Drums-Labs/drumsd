@@ -95,9 +95,15 @@ def expense_submitted(ctx, amount_cents):
 - **Where it runs.** `env.verify()` runs the function on the host as `drums-osw`, outside the desktop. The agent
   cannot change the code that scores it. Do not put checker scripts inside the desktop: the agent runs as the
   same user that owns those files and can rewrite them.
-- **What it can see.** `ctx.read_file(path)` returns a file's bytes. `ctx.run(command, shell=False)` runs a command in
-  the desktop as `user` and returns `{"returncode", "output", "error"}`. Also: `ctx.options`, `ctx.task`, `ctx.workdir`.
-  It sees only the desktop of the env being verified.
+- **What it can see.** `ctx.read_file(path)` returns a file's bytes. `ctx.stat(path)` and `ctx.list_dir(path)` return
+  a file's metadata and a directory's entries. `ctx.run(command, shell=False)` runs a command in the desktop as `user`
+  and returns `{"returncode", "output", "error"}`. Also: `ctx.options`, `ctx.task`, `ctx.workdir`. It sees only the
+  desktop of the env being verified.
+- **Out-of-band reads** (`osw.out_of_band_reads`). The three file calls are answered by drumsd from the env's own
+  root while the episode is frozen, so nothing the agent left running can answer, swap or hide a file. `ctx.run` is
+  still in the running desktop. The reply's `audit.reads` says `out_of_band` only when the checker ran no command.
+  A read the agent's input broke (a FIFO at the path, a file past the limit, a symlink loop) makes the attempt a
+  failure (score 0, `info.read_error`), even if the checker catches the exception.
 - **Python.** The checker venv (`/opt/drums/osw-venv`: OSWorld's checker dependencies, e.g. `openpyxl`, `pandas`,
   `requests`). Use the standard library or those packages.
 - **The result.** A finite number (a `bool` counts as 0/1), or `{"score": number, "info": {...}}`. `info` comes back in

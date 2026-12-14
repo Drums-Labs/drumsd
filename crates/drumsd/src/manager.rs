@@ -2994,6 +2994,8 @@ impl Manager {
                          "provision_url": format!("http://127.0.0.1:{port}/provision/{token}"),
                          // lab verifiers named by hash (and by file name with verifiers.sandbox_named) run in drumsd's sandbox
                          "sandbox_url": format!("http://127.0.0.1:{port}/provision/{token}/verifier"),
+                         // file reads from the env's own root while it is frozen (osw.out_of_band_reads)
+                         "state_url": if o.out_of_band_reads { json!(format!("http://127.0.0.1:{port}/provision/{token}/state")) } else { Value::Null },
                          "sandbox_named": self.cfg.verifiers.sandbox_named});
         let timeout = Duration::from_secs(if verb == "evaluate" { o.eval_timeout_s } else { o.setup_timeout_s });
         let mut cmd = std::process::Command::new(&o.python);
@@ -3050,6 +3052,45 @@ impl Manager {
     /// A task setup step that needs root (its command runs sudo), sent by the OSWorld helper of a running setup or
     /// checker call through that call's capability URL. Runs in the slot as the desktop user with sudo for this step
     /// only (drumsd_linux::provision). Reply in the guest server's /setup/execute form.
+    /// The env an out-of-band read of this capability targets (docs/design/out-of-band-reads.md), if the host reads out
+    /// of band at all.
+    pub fn oob_env(&self, target: &ProvisionTarget) -> R<Option<drumsd_linux::oob::Env>> {
+        let Some(o) = self.cfg.osw.as_ref().filter(|o| o.out_of_band_reads) else { return Ok(None) };
+        let num = target.num;
+        let slot = {
+            let map = self.slots.read().unwrap();
+            map.values().find(|s| s.view.read().unwrap().num == num && !s.view.read().unwrap().state.is_terminal()).cloned()
+        }
+        .ok_or_else(|| ApiError::new(409, format!("no live env in slot {num}")))?;
+        let v = slot.view.read().unwrap();
+        let (pid, ticks, cgroup) = match &target.tree {
+            Some((p, cg)) => (Some(*p), drumsd_linux::oob::start_ticks(std::path::Path::new("/proc"), *p), cg.clone()),
+            None => (v.init_pid, v.init_start_ticks.clone(), self.episode_cg(num, v.leaf)),
+        };
+        let (Some(init_pid), Some(init_start_ticks)) = (pid, ticks) else {
+            return Err(ApiError::new(409, format!("env {} has no running tree", v.id)));
+        };
+        Ok(Some(drumsd_linux::oob::Env {
+            init_pid,
+            init_start_ticks,
+            cgroup,
+            limits: drumsd_linux::oob::Limits { max_bytes: o.oob_max_bytes, max_files: o.oob_max_files },
+            freeze_deadline: Duration::from_secs_f64(o.oob_freeze_s.max(0.1)),
+        }))
+    }
+
+    /// One out-of-band read for the OSWorld helper of a running call, through that call's capability URL. The reply
+    /// is the op's result or {"ok": false, "read_error": {kind, by, detail}}; a host fault is reported, never a score.
+    pub async fn provision_state(self: &Arc<Self>, token: &str, body: Value) -> R<Value> {
+        let target = self.provision_tokens.lock().unwrap().get(token).cloned().ok_or_else(|| ApiError::new(403, "unknown or expired provisioning token"))?;
+        let env = self.oob_env(&target)?.ok_or_else(|| ApiError::new(404, "out-of-band reads are off on this host (osw.out_of_band_reads)"))?;
+        let op = body["op"].as_str().unwrap_or("").to_string();
+        let v = tokio::task::spawn_blocking(move || env.request(&body)).await.map_err(e500)?;
+        let by = v["read_error"]["by"].as_str().unwrap_or("none").to_string();
+        self.metrics.inc("drumsd_oob_reads_total", &[("op", op.as_str()), ("error_by", by.as_str())], 1.0);
+        Ok(v)
+    }
+
     pub async fn provision_step(self: &Arc<Self>, token: &str, body: Value) -> R<Value> {
         let target = self.provision_tokens.lock().unwrap().get(token).cloned().ok_or_else(|| ApiError::new(403, "unknown or expired provisioning token"))?;
         let num = target.num;

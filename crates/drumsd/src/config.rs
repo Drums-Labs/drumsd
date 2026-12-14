@@ -385,6 +385,29 @@ pub struct OswConfig {
     /// None = /var/lib/drums/assets.
     #[serde(default)]
     pub assets_dir: Option<PathBuf>,
+    /// Read the end state out of band (docs/design/out-of-band-reads.md): lab verifiers' file reads come from the env's
+    /// own root, read by drumsd while the episode is frozen. Off until the adversarial host suite passes.
+    #[serde(default)]
+    pub out_of_band_reads: bool,
+    /// The most bytes one out-of-band read may return; a bigger file is the agent's failure.
+    #[serde(default = "d_oob_bytes")]
+    pub oob_max_bytes: u64,
+    /// The most files one out-of-band tree may list; more is the agent's failure.
+    #[serde(default = "d_oob_files")]
+    pub oob_max_files: usize,
+    /// How long a freeze may take before the read fails (the agent's if a task of its episode is stuck in D state).
+    #[serde(default = "d_oob_freeze")]
+    pub oob_freeze_s: f64,
+}
+
+fn d_oob_bytes() -> u64 {
+    64 << 20
+}
+fn d_oob_files() -> usize {
+    20_000
+}
+fn d_oob_freeze() -> f64 {
+    10.0
 }
 
 pub const DEFAULT_ASSETS_DIR: &str = "/var/lib/drums/assets";
