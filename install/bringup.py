@@ -2,8 +2,11 @@
 
 1. Slot 0 is provisioned cold from the read-only image (`sharedos_rootfs.candidate provision`): overlay root, namespaces,
    cgroup, Xorg (dummy driver), GNOME, the OSWorld guest server.
-2. Once the desktop is ready, Nautilus is activated over D-Bus and the slot is checkpointed at once (`candidate snapshot`),
-   as the final comparison's ensure_origin does (the Nautilus activation and the dump must be within a second or two).
+2. Once the desktop is ready, Nautilus is activated over D-Bus (its first start writes its settings and tags database
+   into the home folder). The slot is checkpointed (`candidate snapshot`) only once the session has settled: Nautilus
+   has exited on its own, GNOME Shell's startup marker is gone, and nothing in the home folder changed for 10 s. A dump
+   taken earlier left those writes to happen after every restore, so two restores of one checkpoint differed in the
+   home folder (the file manager's tags folder and the GVfs metadata journal).
 3. drumsd is started and adopts slot 0 as the image checkpoint (template server; the reference state hash is taken from
    the running origin). drumsd records the origin's provenance (runtime sources and image inspection digests); on a re-run
    whose sources or inspection changed (e.g. new login facts) the stale checkpoint is deleted and slot 0 provisioned again.
@@ -31,6 +34,46 @@ def guest(port, method, path, body=None, timeout=30):
 
 def sh(port, cmd):
     return json.loads(guest(port, "POST", "/execute", {"command": cmd, "shell": True}))
+
+
+# One line per entry under the home folder: path, type, size, mtime and, for small files, the content's sha256.
+HOME_DIGEST = r"""
+import hashlib, os, stat
+h = hashlib.sha256()
+for d, dirs, files in os.walk(os.path.expanduser("~")):
+    dirs.sort()
+    for n in sorted(dirs) + sorted(files):
+        p = os.path.join(d, n)
+        try:
+            st = os.lstat(p)
+            line = f"{p} {stat.S_IFMT(st.st_mode):o} {st.st_size} {st.st_mtime_ns}"
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 1 << 20:
+                with open(p, "rb") as f:
+                    line += " " + hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            line = f"{p} gone"
+        h.update(line.encode() + b"\n")
+print(h.hexdigest())
+"""
+
+
+def settle(port, quiet_s=10, limit_s=240):
+    """Wait until the session has nothing left to write: Nautilus (started by D-Bus activation) has exited on its own,
+    GNOME Shell's startup marker (removed by a timer after login) is gone, and the home folder is unchanged for quiet_s.
+    Returns what it waited for; raises when the session does not settle within limit_s."""
+    t0, last, since = time.monotonic(), None, None
+    while time.monotonic() - t0 < limit_s:
+        busy = sh(port, 'pgrep -x nautilus >/dev/null && echo nautilus; [ -e "/run/user/$(id -u)/gnome-shell-disable-extensions" ] && echo shell')
+        busy = (busy.get("output") or "").split()
+        home = json.loads(guest(port, "POST", "/execute", {"command": ["python3", "-I", "-c", HOME_DIGEST], "shell": False}))
+        digest = (home.get("output") or "").strip()
+        now = time.monotonic()
+        if busy or not digest or digest != last:
+            last, since = digest, now
+        elif now - since >= quiet_s:
+            return {"seconds": round(now - t0, 1), "quiet_s": quiet_s}
+        time.sleep(1)
+    raise RuntimeError(f"origin session did not settle within {limit_s} s (still running: {busy or 'nothing'}; home folder still changing)")
 
 
 def api(url, token, method, path, body=None, timeout=900):
@@ -125,8 +168,9 @@ def main():
     r = json.loads(guest(port, "POST", "/execute", {"command": ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
                                                                "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.StartServiceByName", "org.gnome.Nautilus", "0"],
                                                    "shell": False}))
+    settled = settle(port)
     verb("sharedos_rootfs.candidate", "snapshot", "--slot", "0")
-    step("nautilus_and_snapshot", t0, nautilus=str(r.get("output"))[:200])
+    step("nautilus_and_snapshot", t0, nautilus=str(r.get("output"))[:200], settled=settled)
 
     t0 = time.monotonic()
     subprocess.run(["systemctl", "enable", "--now", "drumsd"], check=True)

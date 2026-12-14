@@ -7,6 +7,12 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Every restore of the image checkpoint starts with the same home folder.** Bring-up dumped the origin a second
+  after activating Nautilus. After each restore, Nautilus then finished starting and exited, and GNOME Shell's
+  startup timer removed its marker file. Both wrote into the home folder: the file manager's tags folder and the GVfs
+  metadata journal. So two restores of one checkpoint differed there. Bring-up now waits for the session to settle
+  before the dump: Nautilus has exited on its own, the marker is gone, and the home folder is unchanged for 10 s.
+  `bringup.json` records how long that took. A host picks this up when its checkpoint is provisioned again.
 - **Running `install.sh` again keeps the host's config.** It used to rewrite `/etc/drums/drumsd.json` and
   `rootfs-config.json` from its template, so upgrading a tuned host reset its restore permits and price, and pointed
   `lower` back at the bare base image, dropping any image layer. It now keeps every existing setting. Only the keys
