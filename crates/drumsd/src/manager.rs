@@ -115,6 +115,11 @@ pub struct SlotRecord {
     /// Why it was destroyed when it was not a client's DELETE (e.g. `lease: idle 1800 s`).
     #[serde(default)]
     pub closed_reason: Option<String>,
+    /// The key of this episode's recorded start state for the reward audit's expect_only scope (the OSWorld helper keeps
+    /// it in its cache): set by the task setup that recorded it, inherited from the saved state an env is made from (a
+    /// fork child's start state is its parent's). None: no start state recorded (verify then reports scope_unchecked).
+    #[serde(default)]
+    pub scope_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +158,9 @@ pub struct CheckpointRecord {
     /// during the dump: every env made from it starts with a failed `no_app_crash` gate naming this reason.
     #[serde(default)]
     pub crash_taint: Option<String>,
+    /// The scope start state of the env it was captured from (`SlotRecord::scope_key`): envs made from it inherit it.
+    #[serde(default)]
+    pub scope_key: Option<String>,
 }
 
 /// Why an installed image's checkpoint does not match this drumsd's runtime (None: it matches, or it is a saved state).
@@ -865,6 +873,7 @@ impl Manager {
                 delete_with_children: false,
                 last_used_epoch: None,
                 crash_taint: None,
+                scope_key: None,
             };
             // the alive gate's reference set comes from the dump itself (CRIU's log of what it seized)
             if let Err(e) = write_dumped_reference(&sp.dir) {
@@ -1062,6 +1071,7 @@ impl Manager {
             }
             None => (c.task.clone(), false),
         };
+        let scope_key = inherited_scope_key(setup_on_restore, &c);
         let num = self.alloc_num()?;
         let id = self.fresh_id(num);
         let (targets, handles) = match self.bind_proxies(num).await {
@@ -1105,6 +1115,7 @@ impl Manager {
             dirty_base: None,
             dirty_depth: 0,
             dirty_base_uptime_us: None,
+            scope_key,
         };
         let slot = Arc::new(Slot {
             id: id.clone(),
@@ -1372,14 +1383,17 @@ impl Manager {
                     (v.task.clone(), v.task_setup_on_restore, v.num)
                 };
                 let mut setup_s = None;
+                let mut new_scope_key = None;
                 if let (Some(t), true) = (task, on_restore) {
                     if osworld_task_id(&t).is_some() {
                         let ts = Instant::now();
                         let me = self.clone();
                         // the new tree is not in the slot record yet: provisioning steps of this setup run in it
                         let tree = Some((ok.pid, self.episode_cg(num, ok.leaf)));
-                        let extra = Some(scope_key(&slot.view.read().unwrap().id, ok.pid));
+                        let key = scope_key_of(&slot.view.read().unwrap().id, ok.pid);
+                        let extra = Some(scope_extra(&key));
                         let r = tokio::task::spawn_blocking(move || me.osw_on("setup", num, &t, extra, tree)).await.map_err(e500)?;
+                        new_scope_key = Some(key);
                         let secs = ts.elapsed().as_secs_f64();
                         setup_s = Some(round3(secs));
                         self.account(Some(slot), |l| l.op("task_setup", secs, r.is_ok()));
@@ -1445,6 +1459,9 @@ impl Manager {
                     r.state = SlotState::finish(op, &Outcome::Ok);
                     r.episode += 1;
                     r.init_pid = Some(ok.pid);
+                    if new_scope_key.is_some() {
+                        r.scope_key = new_scope_key.clone();
+                    }
                     r.leaf = ok.leaf;
                     r.init_start_ticks = Some(ok.start_ticks.clone());
                     r.gates = ok.gates.clone();
@@ -2264,6 +2281,8 @@ impl Manager {
                 c.lease = Some(state_lease);
                 c.delete_with_children = delete_with_children;
                 c.crash_taint = taint.clone();
+                // and the episode's scope start state, which the captured state already went through
+                c.scope_key = slot.view.read().unwrap().scope_key.clone();
                 self.put_ckpt(&c);
                 c
             });
@@ -3078,10 +3097,11 @@ impl Manager {
         let _g = slot.op.lock().await;
         begin_op(&slot, Op::Step)?;
         self.took_input(&slot);
-        let (num, extra) = {
+        let (num, key) = {
             let v = slot.view.read().unwrap();
-            (v.num, v.init_pid.map(|p| scope_key(&v.id, p)))
+            (v.num, v.init_pid.map(|p| scope_key_of(&v.id, p)))
         };
+        let extra = key.as_deref().map(scope_extra);
         let me = self.clone();
         let t = task.clone();
         let ts = Instant::now();
@@ -3097,6 +3117,7 @@ impl Manager {
             Ok(_) => Ok(self.put_slot(&slot, |r| {
                 r.task = Some(task.clone());
                 r.task_setup_on_restore = true;
+                r.scope_key = key.clone();
                 r.verified = None;
                 r.timings.insert("task_setup".into(), round3(secs));
             })),
@@ -3130,9 +3151,9 @@ impl Manager {
         let _g = slot.op.lock().await;
         self.gone_check(&slot, "verify")?;
         let t0 = Instant::now();
-        let (task, state, pid) = {
+        let (task, state, pid, start_key) = {
             let v = slot.view.read().unwrap();
-            (v.task.clone(), v.state.clone(), v.init_pid)
+            (v.task.clone(), v.state.clone(), v.init_pid, v.scope_key.clone())
         };
         let task = task.ok_or_else(|| ApiError::new(400, format!("slot {id} has no task: create it with a task, or POST /v1/slots/{id}/task")))?;
         let tid = osworld_task_id(&task).ok_or_else(|| ApiError::new(400, "slot's task is not an OSWorld task (no evaluator)"))?;
@@ -3152,7 +3173,8 @@ impl Manager {
         };
         let me = self.clone();
         let t = task.clone();
-        let extra = pid.map(|p| scope_key(id, p));
+        // the recorded start state (a record from drumsd 0.x before scope_key was kept: the key its setup used)
+        let extra = start_key.or_else(|| pid.map(|p| scope_key_of(id, p))).as_deref().map(scope_extra);
         let r = match &quarantined {
             None => tokio::task::spawn_blocking(move || me.osw("evaluate", num, &t, extra)).await.map_err(e500)?,
             Some(why) => Ok(json!({"skipped": format!("quarantined: {why}")})),
@@ -3613,8 +3635,24 @@ fn begin_op(slot: &Slot, op: Op) -> Result<SlotState, ApiError> {
 
 /// What the OSWorld helper keys an episode's recorded start state by (`scope` mode `expect_only`): the env and its
 /// process tree, so a restore (a new tree) records a new start state and nothing carries over between episodes.
-fn scope_key(env_id: &str, init_pid: i32) -> Value {
-    json!({"scope_key": format!("{env_id}-{init_pid}")})
+/// The key a task setup records its scope start state under: unique per env and process tree.
+fn scope_key_of(env_id: &str, init_pid: i32) -> String {
+    format!("{env_id}-{init_pid}")
+}
+
+/// The scope start state a new env made from `c` starts with: the saved state's, unless the task's setup runs again
+/// after every restore (it then records the env's own).
+fn inherited_scope_key(setup_on_restore: bool, c: &CheckpointRecord) -> Option<String> {
+    if setup_on_restore {
+        None
+    } else {
+        c.scope_key.clone()
+    }
+}
+
+/// The helper request's `extra` that names a scope start state.
+fn scope_extra(key: &str) -> Value {
+    json!({"scope_key": key})
 }
 
 /// The error for an operation the env's state does not allow.
@@ -4154,6 +4192,7 @@ mod tests {
             dirty_base: None,
             dirty_depth: 0,
             dirty_base_uptime_us: None,
+            scope_key: None,
         }
     }
 
@@ -4299,6 +4338,25 @@ mod tests {
         assert!(view(&r)["lease_expires_epoch"].is_null());
     }
 
+    #[test]
+    fn a_saved_states_scope_start_state_is_inherited_unless_setup_runs_again() {
+        let mut c = ck(Some("s-1"), None);
+        assert_eq!(inherited_scope_key(false, &c), None);
+        c.scope_key = Some("s-1-4242".into());
+        assert_eq!(inherited_scope_key(false, &c).as_deref(), Some("s-1-4242")); // a fork child: its parent's start
+        assert_eq!(inherited_scope_key(true, &c), None); // its own setup records its own
+        assert_eq!(scope_extra("s-1-4242"), json!({"scope_key": "s-1-4242"}));
+        assert_eq!(scope_key_of("s-9", 77), "s-9-77");
+        // records written before the field existed still load
+        let old: CheckpointRecord = serde_json::from_value({
+            let mut v = serde_json::to_value(ck(None, None)).unwrap();
+            v.as_object_mut().unwrap().remove("scope_key");
+            v
+        })
+        .unwrap();
+        assert_eq!(old.scope_key, None);
+    }
+
     fn ck(captured_from: Option<&str>, provenance: Option<Value>) -> CheckpointRecord {
         CheckpointRecord {
             id: "osworld-ubuntu".into(),
@@ -4318,6 +4376,7 @@ mod tests {
             delete_with_children: false,
             last_used_epoch: None,
             crash_taint: None,
+            scope_key: None,
         }
     }
 

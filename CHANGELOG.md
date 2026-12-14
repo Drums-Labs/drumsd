@@ -7,6 +7,9 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Reward audit, `expect_only`: a fork child keeps its parent's start state.** Before this, an env made from a saved
+  state (every fork child) had no recorded start state, so its verify always said `scope_unchecked`. The start state's
+  key now travels with the saved state, and envs made from it inherit it. Records written before this still load.
 - **Reward audit: scope mode `expect_only`.** It checks every side effect against a declared expected set
   (`docs/reward-audit.md`).
   - The whole home folder is scanned by default, app state included.

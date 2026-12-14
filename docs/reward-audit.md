@@ -35,7 +35,10 @@ change the episode made, not only those under a few task folders. What it covers
   settings (`~/.config/dconf`), browser profiles, office settings, recent files and the trash.
 - **Start state.** The start state is scanned at the end of the task's setup, on this episode. It is kept on the host
   in the OSWorld helper's cache directory, keyed by env and process tree, so nothing in the desktop can change it. A
-  restore records a new one. A task can give `manifest` instead.
+  restore whose setup runs again records a new one. An env made from a saved state (a fork child, or `from_state`)
+  starts with the start state of the env the state was saved from: the diff covers everything since that setup,
+  including what happened before the save. Start states older than two days are pruned, so an env made from an
+  older saved state is `scope_unchecked`. A task can give `manifest` instead.
 - **Violations.** Every file changed, created or deleted since the start that no `expected` glob covers is a
   violation: `scope_violation`.
 - **No start state.** If no start state was recorded (an older drumsd, or a setup scan that failed), the result is
