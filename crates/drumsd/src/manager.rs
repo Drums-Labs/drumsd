@@ -507,6 +507,7 @@ impl Manager {
         let policy = Policy { max_attempts: cfg.max_attempts };
         let token = cfg.load_token()?;
         cfg.check_listen()?;
+        cfg.check_env_defects()?;
         let mut u: Usage = journal.get("meta", "usage").map_err(|e| format!("usage ledger: {e}"))?.unwrap_or_default();
         if u.window_start_epoch == 0.0 {
             u.window_start_epoch = drumsd_linux::now_epoch();
@@ -3226,10 +3227,21 @@ impl Manager {
         // unattributed crashes the watch did not count against this episode (its tree ran no Chrome then): reported, so a
         // valid verdict next to a crash elsewhere on the host is never silent
         let crash_not_counted = self.crash_judgment(&slot).map(|(_, j)| j.excused).unwrap_or_default();
-        let invalid_by = if valid { None } else { Some(invalid_by(&v, verify_start)) };
+        let defect_names: Vec<String> = self.cfg.crash_env_defects.iter().map(|d| d.process.clone()).collect();
+        let invalid_by = if valid { None } else { Some(invalid_by(&v, verify_start, &defect_names)) };
+        // labelled where the crash is reported, never dropped silently: env_defect:<process>
+        let env_defects: Vec<Value> = env_defects_of(&v, &defect_names)
+            .into_iter()
+            .filter_map(|p| self.cfg.crash_env_defects.iter().find(|d| d.process == p))
+            .map(|d| json!({"label": format!("env_defect:{}", d.process), "process": d.process, "reason": d.reason, "link": d.link}))
+            .collect();
+        let mut audit = audit;
+        if !env_defects.is_empty() {
+            audit["env_defects"] = json!(env_defects.iter().map(|d| d["label"].clone()).collect::<Vec<_>>());
+        }
         let out = json!({
             "slot": v.id, "episode": v.episode, "task_id": tid, "score": score, "valid": valid,
-            "validity": v.validity, "invalid_reasons": invalid_reasons(&v), "invalid_by": invalid_by, "crash_not_counted": crash_not_counted, "checker_skipped": detail.get("skipped"),
+            "validity": v.validity, "invalid_reasons": invalid_reasons(&v), "invalid_by": invalid_by, "env_defects": env_defects, "crash_not_counted": crash_not_counted, "checker_skipped": detail.get("skipped"),
             "state": v.state.name(), "gates": v.gates, "checker_error": err,
             "checker": {"func": task["evaluator"]["func"], "osworld_commit": detail["osworld_commit"], "seconds": detail["seconds"],
                         "postconfig_ran": detail["postconfig_ran"], "verifier": detail.get("verifier"), "info": detail.get("info"),
@@ -3762,7 +3774,7 @@ pub fn invalid_reasons(r: &SlotRecord) -> Vec<String> {
 /// or retry it. Everything else is "host": a crash during restore, setup or the checker, a crash inherited from a saved
 /// state, any crash the watch could not place or vouch for, an episode with no action, and every other failed gate,
 /// quarantine or state.
-pub fn invalid_by(r: &SlotRecord, verify_start: f64) -> &'static str {
+pub fn invalid_by(r: &SlotRecord, verify_start: f64, defects: &[String]) -> &'static str {
     let Validity::Invalid { gates } = &r.validity else { return "host" };
     if gates.as_slice() != [Gate::NoAppCrash] || !matches!(r.state, SlotState::Ready) {
         return "host";
@@ -3772,13 +3784,35 @@ pub fn invalid_by(r: &SlotRecord, verify_start: f64) -> &'static str {
     if !d["inherited"].is_null() || d["incomplete"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
         return "host";
     }
-    let crashes = d["crashes"].as_array().cloned().unwrap_or_default();
+    let all = d["crashes"].as_array().cloned().unwrap_or_default();
+    // a known defect of the env image crashes whatever the agent does: never the agent's
+    let crashes: Vec<Value> = all.iter().filter(|c| !is_env_defect(c, defects)).cloned().collect();
     let during_turns = |c: &Value| c["epoch"].as_f64().map(|t| t >= first && t < verify_start).unwrap_or(false);
     if !crashes.is_empty() && crashes.iter().all(|c| c["cgroup"].is_string() && during_turns(c)) {
         "agent"
     } else {
         "host"
     }
+}
+
+fn is_env_defect(c: &Value, defects: &[String]) -> bool {
+    c["comm"].as_str().map(|n| defects.iter().any(|d| d == n)).unwrap_or(false)
+}
+
+/// The known env defects (`crash_env_defects`, by exact process name) among the episode's crashes, sorted.
+pub fn env_defects_of(r: &SlotRecord, defects: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = r
+        .gates
+        .get(Gate::NoAppCrash)
+        .and_then(|g| g.detail["crashes"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| is_env_defect(c, defects))
+        .filter_map(|c| c["comm"].as_str().map(String::from))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The `no_app_crash` detail in words: what died of what, or why the watch cannot vouch for the episode.
@@ -4302,27 +4336,54 @@ mod tests {
         };
         let turns = Some((3, 100.0));
         // between the first action (100) and the start of verify (200): the agent's
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns), 200.0), "agent");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(100.0), crash_at(199.9)], "incomplete": []}), turns), 200.0), "agent");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns), 200.0, &[]), "agent");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(100.0), crash_at(199.9)], "incomplete": []}), turns), 200.0, &[]), "agent");
         // before the first action (restore, setup), during the checker, or with no action in this episode: the host's
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(99.0)], "incomplete": []}), turns), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(200.0)], "incomplete": []}), turns), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0), crash_at(250.0)], "incomplete": []}), turns), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), None), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), Some((2, 100.0))), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(99.0)], "incomplete": []}), turns), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(200.0)], "incomplete": []}), turns), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0), crash_at(250.0)], "incomplete": []}), turns), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), None), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), Some((2, 100.0))), 200.0, &[]), "host");
         // a crash the watch could not place or vouch for, or one inherited from a saved state: the host's
         let unplaced = json!({"epoch": 150.0, "tgid": 7, "comm": "chrome", "signal_name": "SIGSEGV", "cgroup": null});
-        assert_eq!(invalid_by(&with(json!({"crashes": [unplaced], "incomplete": []}), turns), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": ["the kernel dropped process events"]}), turns), 200.0), "host");
-        assert_eq!(invalid_by(&with(json!({"inherited": "t", "checkpoint": "s", "crashes": [], "incomplete": []}), turns), 200.0), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [unplaced], "incomplete": []}), turns), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"crashes": [crash_at(150.0)], "incomplete": ["the kernel dropped process events"]}), turns), 200.0, &[]), "host");
+        assert_eq!(invalid_by(&with(json!({"inherited": "t", "checkpoint": "s", "crashes": [], "incomplete": []}), turns), 200.0, &[]), "host");
         // another failed gate next to the crash, or a quarantined env: the host's
         let mut both = with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns);
         both.gates.push(GateResult::fail(Gate::NoOomKill, 0.0, json!({"oom_kills": 1})));
         both.validity = both.gates.validity(&required_gates());
-        assert_eq!(invalid_by(&both, 200.0), "host");
+        assert_eq!(invalid_by(&both, 200.0, &[]), "host");
         let mut q = with(json!({"crashes": [crash_at(150.0)], "incomplete": []}), turns);
         q.state = SlotState::Quarantined { reason: "client".into() };
-        assert_eq!(invalid_by(&q, 200.0), "host");
+        assert_eq!(invalid_by(&q, 200.0, &[]), "host");
+    }
+
+    #[test]
+    fn a_known_env_defect_is_never_the_agents_and_is_named() {
+        let crash = |comm: &str, t: f64| json!({"epoch": t, "tgid": 7, "pid": 7, "comm": comm, "signal_name": "SIGSEGV", "cgroup": "/x/slot"});
+        let rec = |crashes: Value| {
+            let mut r = qrec(SlotState::Ready);
+            r.episode = 3;
+            r.first_action = Some((3, 100.0));
+            r.gates.push(GateResult::fail(Gate::NoAppCrash, 0.0, json!({"crashes": crashes, "incomplete": []})));
+            r.validity = r.gates.validity(&required_gates());
+            r
+        };
+        let defects = vec!["gnome-control-c".to_string()];
+        // Settings crashed during the agent's turns: the image's defect, the host's
+        let r = rec(json!([crash("gnome-control-c", 150.0)]));
+        assert_eq!(invalid_by(&r, 200.0, &defects), "host");
+        assert_eq!(env_defects_of(&r, &defects), vec!["gnome-control-c".to_string()]);
+        assert_eq!(invalid_by(&r, 200.0, &[]), "agent", "without the entry it would be the agent's");
+        // exact names only: another process with a similar name is not covered
+        let r = rec(json!([crash("gnome-control", 150.0)]));
+        assert_eq!(invalid_by(&r, 200.0, &defects), "agent");
+        assert!(env_defects_of(&r, &defects).is_empty());
+        // a defect next to a crash the agent caused: still the agent's, and the defect is still named
+        let r = rec(json!([crash("gnome-control-c", 150.0), crash("nautilus", 160.0)]));
+        assert_eq!(invalid_by(&r, 200.0, &defects), "agent");
+        assert_eq!(env_defects_of(&r, &defects), vec!["gnome-control-c".to_string()]);
     }
 
     #[test]
