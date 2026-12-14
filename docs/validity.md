@@ -63,8 +63,9 @@ r.invalid_reasons  # ["no_app_crash: chrome (pid 15003) died of SIGILL; a child 
     from a saved state; a crash the watch could not place or vouch for; an episode with no action; and any other
     failed gate, quarantine or state.
   `valid` stays false either way: the desktop did not stay intact. `invalid_by` only says whose fault that is.
-- **Known defects of the env image: `crash_env_defects`.** Some apps crash on their own whatever the agent does. In
-  `osworld-ubuntu`, Settings dies at launch because the env has no UPower daemon ([#62](https://github.com/Drums-Labs/drumsd/issues/62)).
+- **Known defects of the env image: `crash_env_defects`.** Some apps crash on their own whatever the agent does. None
+  is listed today: Settings in `osworld-ubuntu`, which died at launch without a UPower daemon ([#62](https://github.com/Drums-Labs/drumsd/issues/62)),
+  now gets the image's own `upowerd`.
   - **The list:** exact process names (the kernel's comm, at most 15 bytes), each with a reason and the link that
     tracks its fix.
   - **What a listed crash does:** it is never the agent's (`invalid_by: "host"`), and the episode stays invalid.

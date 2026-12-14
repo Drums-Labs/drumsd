@@ -7,6 +7,11 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Settings no longer crashes in `osworld-ubuntu` (#62).** The GNOME desktop now runs the image's own UPower daemon
+  (`upowerd`, as root, on the env's system bus, as `upower.service` does in the VM), so Settings and its power panel
+  open instead of dying of SIGSEGV. The inspection records `system_bus.upowerd`; an image without it gets no daemon.
+  The `gnome-control-c` entry is removed from `crash_env_defects`, which is now empty by default. Takes effect at the
+  next install, which regenerates the inspection.
 - **Known env image defects: `crash_env_defects`.** A crash of a listed process is the host's (`invalid_by: "host"`),
   never the agent's. Each entry names the exact process (kernel comm), a reason and the link that tracks the fix.
   verify names it (`env_defects`: `env_defect:<process>`, reason, link) and the audit lists it. The default lists

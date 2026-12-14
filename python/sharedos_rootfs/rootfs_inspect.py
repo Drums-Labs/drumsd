@@ -400,7 +400,9 @@ def inspect_rootfs(root: str, image_sha256=None) -> dict:
     passwd = (_read(os.path.join(root, "etc/passwd")) or b"").decode(errors="replace")
     system_bus = {"system_conf": _exists(root, "usr/share/dbus-1/system.conf") or _exists(root, "etc/dbus-1/system.conf"),
                   "messagebus_user": any(l.split(":")[0] == "messagebus" for l in passwd.splitlines()),
-                  "machine_id": _exists(root, "var/lib/dbus/machine-id") or _exists(root, "etc/machine-id")}
+                  "machine_id": _exists(root, "var/lib/dbus/machine-id") or _exists(root, "etc/machine-id"),
+                  # the image's UPower daemon: Settings (and the shell's power indicator) need it on the system bus
+                  "upowerd": next(("/" + p for p in ("usr/libexec/upowerd", "usr/lib/upower/upowerd") if _exists(root, p)), None)}
     blockers = []
     if not rel:
         blockers.append("/etc/os-release missing: this does not look like a root filesystem")

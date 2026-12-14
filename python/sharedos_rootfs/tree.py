@@ -231,6 +231,12 @@ def services_plan(plan: dict) -> list:
                             "XDG_CURRENT_DESKTOP and it will not be guessed")
         specs.append({"name": "system_dbus", "argv": [bins["dbus-daemon"], "--system", "--nofork", "--nopidfile"], "user": "root",
                       "mkdirs": {"/run/dbus": 0o755}, "wait": {"path": "/run/dbus/system_bus_socket"}, "critical": True})
+        # The image's UPower daemon on that bus, as systemd starts it in the VM (upower.service). Without it Settings dies of
+        # SIGSEGV at launch (libupower's client is NULL) and the power panel cannot work. Critical: a desktop whose Settings
+        # would crash is not the image's desktop.
+        if sysb.get("upowerd"):
+            specs.append({"name": "upower", "argv": [sysb["upowerd"]], "user": "root", "mkdirs": {"/var/lib/upower": 0o755},
+                          "wait": {"alive_s": 1}, "critical": True})
     specs.append({"name": "dbus", "argv": [bins["dbus-daemon"], "--session", f"--address=unix:path=/run/user/{uid}/bus",
                                            "--nofork", "--nopidfile"], "wait": {"path": f"/run/user/{uid}/bus"}, "critical": True})
     if decision == "xvfb_in_image":
