@@ -1,0 +1,597 @@
+//! Out-of-band reads of an env's end state (docs/design/out-of-band-reads.md).
+//!
+//! drumsd reads the env's files itself, as root on the host, through the env init's root (`/proc/<init>/root`), while
+//! the episode's cgroup is frozen. No process of the episode runs during the read, so none can answer in the reader's
+//! place, swap a file back or hide a change. Every path is resolved with `openat2(RESOLVE_IN_ROOT |
+//! RESOLVE_NO_MAGICLINKS)`: a symlink is followed the way an app in the desktop would follow it, never out of the root.
+//!
+//! Every error says whose it is ([`By`]). An input the agent controls (a FIFO at a checked path, a file past the size
+//! limit, a symlink loop, a freeze that a task of the episode stuck in uninterruptible sleep holds up) is the agent's:
+//! the attempt is a valid failure. Anything else is the host's: an infrastructure error, never a score.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+/// Whose an error is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    /// An input the episode controls made the read fail: the attempt is a valid failure.
+    Agent,
+    /// The host could not do the read: an infrastructure error, never a score.
+    Host,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ReadError {
+    pub kind: &'static str,
+    pub by: By,
+    pub detail: String,
+}
+
+impl ReadError {
+    fn agent(kind: &'static str, detail: impl Into<String>) -> Self {
+        ReadError { kind, by: By::Agent, detail: detail.into() }
+    }
+    fn host(kind: &'static str, detail: impl Into<String>) -> Self {
+        ReadError { kind, by: By::Host, detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({:?}): {}", self.kind, self.by, self.detail)
+    }
+}
+
+pub type R<T> = Result<T, ReadError>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The most bytes one file may have (`osw.oob_max_bytes`).
+    pub max_bytes: u64,
+    /// The most regular files one `tree` may list (`osw.oob_max_files`).
+    pub max_files: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { max_bytes: 64 << 20, max_files: 20_000 }
+    }
+}
+
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// What an error from resolving a path the episode controls means.
+fn resolve_error(e: io::Error, path: &str) -> ReadError {
+    match e.raw_os_error() {
+        Some(libc::ELOOP) => ReadError::agent("symlink_loop", format!("{path}: too many levels of symbolic links")),
+        Some(libc::EXDEV) => ReadError::agent("escape", format!("{path}: resolves out of the env's root")),
+        Some(libc::ENAMETOOLONG) => ReadError::agent("name_too_long", path.to_string()),
+        Some(libc::ENOTDIR) => ReadError::agent("not_a_directory", format!("{path}: a component is not a directory")),
+        Some(libc::ENOSYS) => ReadError::host("openat2_unsupported", "the kernel has no openat2 (Linux 5.6 or later)"),
+        _ => ReadError::host("io", format!("{path}: {e}")),
+    }
+}
+
+/// The env's root, opened once, that every read resolves against.
+pub struct Root {
+    fd: OwnedFd,
+}
+
+/// A file's type and metadata, as `stat` gives it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Stat {
+    /// "file", "dir", "symlink", "fifo", "socket", "char", "block"
+    pub kind: &'static str,
+    pub size: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: i64,
+    pub nlink: u64,
+}
+
+fn kind_of(ft: fs::FileType) -> &'static str {
+    if ft.is_file() {
+        "file"
+    } else if ft.is_dir() {
+        "dir"
+    } else if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_fifo() {
+        "fifo"
+    } else if ft.is_socket() {
+        "socket"
+    } else if ft.is_char_device() {
+        "char"
+    } else {
+        "block"
+    }
+}
+
+fn stat_of(m: &fs::Metadata) -> Stat {
+    Stat { kind: kind_of(m.file_type()), size: m.len(), mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), mtime: m.mtime(), nlink: m.nlink() }
+}
+
+fn fd_file(fd: OwnedFd) -> fs::File {
+    fs::File::from(fd)
+}
+
+/// The start time (field 22 of /proc/PID/stat) of a process, in clock ticks since boot.
+pub fn start_ticks(proc_root: &Path, pid: i32) -> Option<String> {
+    let s = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    // the comm (field 2) is in parentheses and may hold spaces or ')': fields count from the last ')'
+    let rest = &s[s.rfind(')')? + 2..];
+    rest.split_whitespace().nth(19).map(|x| x.to_string())
+}
+
+impl Root {
+    /// The root of the env whose init is `pid`, if that process still has the start time recorded for it: a pid the
+    /// kernel handed to another process is refused (a host error: the env's init is gone).
+    pub fn of_init(pid: i32, recorded_start_ticks: &str) -> R<Root> {
+        let proc_root = Path::new("/proc");
+        let same = || start_ticks(proc_root, pid).as_deref() == Some(recorded_start_ticks);
+        if !same() {
+            return Err(ReadError::host("init_gone", format!("pid {pid} is not the env's init any more")));
+        }
+        let root = Self::open_dir(&proc_root.join(pid.to_string()).join("root")).map_err(|e| ReadError::host("init_gone", format!("/proc/{pid}/root: {e}")))?;
+        // checked again: the init could have exited (and its pid been reused) between the first check and the open
+        if !same() {
+            return Err(ReadError::host("init_gone", format!("pid {pid} exited while its root was opened")));
+        }
+        Ok(root)
+    }
+
+    /// A directory as the root (tests, and a root drumsd holds open itself).
+    pub fn open_dir(path: &Path) -> io::Result<Root> {
+        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Root { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+    }
+
+    /// `path` (absolute or relative, always inside the root) opened with `flags`, or None if it does not exist.
+    fn open(&self, path: &str, flags: i32) -> R<Option<OwnedFd>> {
+        let c = CString::new(path.as_bytes()).map_err(|_| ReadError::agent("bad_path", "a path with a NUL byte"))?;
+        let how = OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+        let fd = unsafe { libc::syscall(libc::SYS_openat2, self.fd.as_raw_fd(), c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(resolve_error(e, path));
+        }
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// The type and metadata of `path` (a final symlink is followed, inside the root), or None if it does not exist.
+    pub fn stat(&self, path: &str) -> R<Option<Stat>> {
+        let Some(fd) = self.open(path, libc::O_PATH)? else { return Ok(None) };
+        let m = fd_file(fd).metadata().map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
+        Ok(Some(stat_of(&m)))
+    }
+
+    /// The bytes of the regular file at `path`, or None if it does not exist. A FIFO, socket or device, or a file past
+    /// `max_bytes`, is the agent's error.
+    pub fn read(&self, path: &str, lim: &Limits) -> R<Option<Vec<u8>>> {
+        // O_NONBLOCK: opening a FIFO must not wait for a writer; O_NOCTTY: a terminal never becomes ours
+        let Some(fd) = self.open(path, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)? else { return Ok(None) };
+        let mut f = fd_file(fd);
+        let m = f.metadata().map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
+        if m.is_dir() {
+            return Err(ReadError::agent("is_a_directory", path.to_string()));
+        }
+        if !m.is_file() {
+            return Err(ReadError::agent("not_regular", format!("{path} is a {}", kind_of(m.file_type()))));
+        }
+        if m.len() > lim.max_bytes {
+            return Err(ReadError::agent("too_large", format!("{path}: {} bytes, the limit is {}", m.len(), lim.max_bytes)));
+        }
+        let mut out = Vec::with_capacity(m.len() as usize);
+        // bounded even if the size changed after fstat (nothing runs while frozen, but the limit never depends on it)
+        f.by_ref().take(lim.max_bytes + 1).read_to_end(&mut out).map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
+        if out.len() as u64 > lim.max_bytes {
+            return Err(ReadError::agent("too_large", format!("{path}: more than {} bytes", lim.max_bytes)));
+        }
+        Ok(Some(out))
+    }
+
+    /// A directory's entries (name, type; a symlink is not followed), sorted, or None if it does not exist.
+    pub fn list(&self, path: &str, lim: &Limits) -> R<Option<Vec<(String, &'static str)>>> {
+        let Some(fd) = self.open(path, libc::O_RDONLY | libc::O_DIRECTORY)? else { return Ok(None) };
+        let mut out = entries(&fd, path)?;
+        if out.len() > lim.max_files {
+            return Err(ReadError::agent("too_many_files", format!("{path}: more than {} entries", lim.max_files)));
+        }
+        out.sort();
+        Ok(Some(out.into_iter().map(|(n, k, _)| (n, k)).collect()))
+    }
+
+    /// Every regular file under `roots` (absolute paths inside the env), with its sha256, minus the paths an `ignore`
+    /// glob matches (fnmatch: `*` also matches `/`; a glob may match the full path or the file name). Directory
+    /// symlinks are not followed; a symlink is listed by its target (`symlink:<target>`). Files with more than one
+    /// link are listed in `hardlinked`: the same inode can be changed through a name the scan ignores.
+    pub fn tree(&self, roots: &[String], ignore: &[String], lim: &Limits) -> R<Tree> {
+        let mut t = Tree::default();
+        for r in roots {
+            let Some(fd) = self.open(r, libc::O_RDONLY | libc::O_DIRECTORY)? else { continue };
+            self.walk(fd, r.trim_end_matches('/'), ignore, lim, &mut t)?;
+        }
+        Ok(t)
+    }
+
+    fn walk(&self, dir: OwnedFd, path: &str, ignore: &[String], lim: &Limits, t: &mut Tree) -> R<()> {
+        let mut es = entries(&dir, path)?;
+        es.sort();
+        for (name, kind, _) in es {
+            let p = format!("{path}/{name}");
+            if ignore.iter().any(|g| fnmatch(g, &p) || fnmatch(g, &name)) {
+                continue;
+            }
+            match kind {
+                "dir" => {
+                    // relative to the directory just listed, still never out of the root
+                    if let Some(fd) = self.open(&p, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)? {
+                        self.walk(fd, &p, ignore, lim, t)?;
+                    }
+                }
+                "symlink" => {
+                    let target = readlinkat(&dir, &name).unwrap_or_default();
+                    t.push(p, format!("symlink:{target}"), lim)?;
+                }
+                "file" => {
+                    let Some(fd) = self.open(&p, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW)? else { continue };
+                    let mut f = fd_file(fd);
+                    let m = f.metadata().map_err(|e| ReadError::host("io", format!("{p}: {e}")))?;
+                    if m.len() > lim.max_bytes {
+                        return Err(ReadError::agent("too_large", format!("{p}: {} bytes, the limit is {}", m.len(), lim.max_bytes)));
+                    }
+                    let mut h = Sha256::new();
+                    io::copy(&mut f.by_ref().take(lim.max_bytes + 1), &mut h).map_err(|e| ReadError::host("io", format!("{p}: {e}")))?;
+                    if m.nlink() > 1 {
+                        t.hardlinked.push(p.clone());
+                    }
+                    t.push(p, hex::encode(h.finalize()), lim)?;
+                }
+                // a FIFO, socket or device in a scanned tree is recorded, never opened
+                other => t.push(p, format!("{other}:"), lim)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What `tree` found.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Tree {
+    pub files: BTreeMap<String, String>,
+    pub hardlinked: Vec<String>,
+}
+
+impl Tree {
+    fn push(&mut self, p: String, v: String, lim: &Limits) -> R<()> {
+        if self.files.len() >= lim.max_files {
+            return Err(ReadError::agent("too_many_files", format!("more than {} files under the scanned roots", lim.max_files)));
+        }
+        self.files.insert(p, v);
+        Ok(())
+    }
+}
+
+/// A directory's entries by name, with their type (not following symlinks) and inode.
+fn entries(dir: &OwnedFd, path: &str) -> R<Vec<(String, &'static str, u64)>> {
+    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(ReadError::host("io", format!("{path}: {}", io::Error::last_os_error())));
+    }
+    let d = unsafe { libc::fdopendir(dup) };
+    if d.is_null() {
+        unsafe { libc::close(dup) };
+        return Err(ReadError::host("io", format!("{path}: {}", io::Error::last_os_error())));
+    }
+    let mut out = vec![];
+    loop {
+        let e = unsafe { libc::readdir(d) };
+        if e.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*e).d_name.as_ptr()) }.to_string_lossy().to_string();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let c = CString::new(name.as_bytes()).unwrap();
+        let rc = unsafe { libc::fstatat(libc::dirfd(d), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            continue; // gone since readdir
+        }
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => "file",
+            libc::S_IFDIR => "dir",
+            libc::S_IFLNK => "symlink",
+            libc::S_IFIFO => "fifo",
+            libc::S_IFSOCK => "socket",
+            libc::S_IFCHR => "char",
+            _ => "block",
+        };
+        out.push((name, kind, st.st_ino));
+    }
+    unsafe { libc::closedir(d) };
+    Ok(out)
+}
+
+fn readlinkat(dir: &OwnedFd, name: &str) -> Option<String> {
+    let c = CString::new(name.as_bytes()).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if n < 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+/// Python's fnmatch: `*` matches anything (`/` included), `?` one character, `[...]` a set (`[!...]` its complement).
+pub fn fnmatch(pat: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    fn m(p: &[char], s: &[char]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some('*') => (0..=s.len()).any(|i| m(&p[1..], &s[i..])),
+            Some('?') => !s.is_empty() && m(&p[1..], &s[1..]),
+            Some('[') => {
+                let Some(end) = p.iter().skip(2).position(|c| *c == ']').map(|i| i + 2) else {
+                    return !s.is_empty() && s[0] == '[' && m(&p[1..], &s[1..]);
+                };
+                let Some(&c) = s.first() else { return false };
+                let (neg, set) = if p[1] == '!' { (true, &p[2..end]) } else { (false, &p[1..end]) };
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == '-' {
+                        hit |= set[i] <= c && c <= set[i + 2];
+                        i += 3;
+                    } else {
+                        hit |= set[i] == c;
+                        i += 1;
+                    }
+                }
+                hit != neg && m(&p[end + 1..], &s[1..])
+            }
+            Some(c) => !s.is_empty() && s[0] == *c && m(&p[1..], &s[1..]),
+        }
+    }
+    m(&p, &s)
+}
+
+/// The episode's cgroup, frozen while this lives; thawed when it is dropped.
+pub struct Frozen {
+    cg: std::path::PathBuf,
+    pub seconds: f64,
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let _ = fs::write(self.cg.join("cgroup.freeze"), "0");
+    }
+}
+
+/// Freeze the cgroup `cg` (a directory under /sys/fs/cgroup) and wait until the kernel reports it frozen. Past
+/// `deadline` the cgroup is thawed and the freeze fails: the agent's if a task of the episode is in uninterruptible
+/// sleep (state D: it left something the freeze cannot stop), the host's otherwise.
+pub fn freeze(cg: &Path, deadline: Duration) -> R<Frozen> {
+    let t0 = Instant::now();
+    fs::write(cg.join("cgroup.freeze"), "1").map_err(|e| ReadError::host("freeze", format!("{}: {e}", cg.display())))?;
+    let mut guard = Frozen { cg: cg.to_path_buf(), seconds: 0.0 };
+    loop {
+        let ev = fs::read_to_string(cg.join("cgroup.events")).map_err(|e| ReadError::host("freeze", format!("{}: {e}", cg.display())))?;
+        if ev.lines().any(|l| l.trim() == "frozen 1") {
+            guard.seconds = t0.elapsed().as_secs_f64();
+            return Ok(guard);
+        }
+        if t0.elapsed() > deadline {
+            let states = task_states(cg, Path::new("/proc"));
+            drop(guard);
+            return Err(freeze_timeout(&states, deadline));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Why a freeze missed its deadline, and whose that is, from the states of the cgroup's tasks.
+pub fn freeze_timeout(states: &[(i32, char)], deadline: Duration) -> ReadError {
+    let stuck: Vec<String> = states.iter().filter(|(_, s)| *s == 'D').map(|(t, _)| t.to_string()).collect();
+    if stuck.is_empty() {
+        ReadError::host("freeze_timeout", format!("not frozen after {:.1} s, and no task of the episode was in uninterruptible sleep", deadline.as_secs_f64()))
+    } else {
+        ReadError::agent(
+            "freeze_timeout",
+            format!("not frozen after {:.1} s: task(s) {} of the episode in uninterruptible sleep", deadline.as_secs_f64(), stuck.join(", ")),
+        )
+    }
+}
+
+/// (tid, state) of every thread in `cg` and the cgroups below it.
+pub fn task_states(cg: &Path, proc_root: &Path) -> Vec<(i32, char)> {
+    let mut out = vec![];
+    let mut dirs = vec![cg.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for tid in fs::read_to_string(d.join("cgroup.threads")).unwrap_or_default().lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+            let s = fs::read_to_string(proc_root.join(tid.to_string()).join("stat")).unwrap_or_default();
+            if let Some(st) = s.rfind(')').and_then(|i| s[i + 1..].trim_start().chars().next()) {
+                out.push((tid, st));
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&d) {
+            dirs.extend(rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.path()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn root() -> (tempfile::TempDir, Root) {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("home/user/Documents")).unwrap();
+        fs::create_dir_all(d.path().join("etc")).unwrap();
+        fs::write(d.path().join("etc/hostname"), "env\n").unwrap();
+        fs::write(d.path().join("home/user/Documents/a.txt"), "a").unwrap();
+        let r = Root::open_dir(d.path()).unwrap();
+        (d, r)
+    }
+
+    fn mkfifo(p: &Path) {
+        let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+
+    #[test]
+    fn reads_a_file_and_says_none_for_a_missing_one() {
+        let (_d, r) = root();
+        let l = Limits::default();
+        assert_eq!(r.read("/home/user/Documents/a.txt", &l).unwrap().unwrap(), b"a");
+        assert_eq!(r.read("home/user/Documents/a.txt", &l).unwrap().unwrap(), b"a");
+        assert_eq!(r.read("/home/user/Documents/nope", &l).unwrap(), None);
+        assert_eq!(r.stat("/home/user/Documents/a.txt").unwrap().unwrap().kind, "file");
+    }
+
+    #[test]
+    fn a_symlink_never_leaves_the_root() {
+        let (d, r) = root();
+        let l = Limits::default();
+        let doc = d.path().join("home/user/Documents");
+        // absolute: resolved against the env's root, so the env's own /etc/hostname, never the host's
+        symlink("/etc/hostname", doc.join("abs")).unwrap();
+        assert_eq!(r.read("/home/user/Documents/abs", &l).unwrap().unwrap(), b"env\n");
+        // climbing out: clamped at the root
+        symlink("../../../../../../../../etc/hostname", doc.join("up")).unwrap();
+        assert_eq!(r.read("/home/user/Documents/up", &l).unwrap().unwrap(), b"env\n");
+        // to a host path the env does not have: absent, never the host's file
+        symlink("/etc/passwd", doc.join("host")).unwrap();
+        assert_eq!(r.read("/home/user/Documents/host", &l).unwrap(), None);
+        // a path that climbs from the root itself: clamped too
+        assert_eq!(r.read("/../../../../etc/hostname", &l).unwrap().unwrap(), b"env\n");
+    }
+
+    #[test]
+    fn what_the_agent_controls_is_the_agents_error() {
+        let (d, r) = root();
+        let doc = d.path().join("home/user/Documents");
+        mkfifo(&doc.join("pipe"));
+        let e = r.read("/home/user/Documents/pipe", &Limits::default()).unwrap_err();
+        assert_eq!((e.kind, e.by), ("not_regular", By::Agent));
+        fs::write(doc.join("big"), vec![0u8; 1024]).unwrap();
+        let small = Limits { max_bytes: 1000, max_files: 10 };
+        let e = r.read("/home/user/Documents/big", &small).unwrap_err();
+        assert_eq!((e.kind, e.by), ("too_large", By::Agent));
+        symlink("loop2", doc.join("loop1")).unwrap();
+        symlink("loop1", doc.join("loop2")).unwrap();
+        let e = r.read("/home/user/Documents/loop1", &Limits::default()).unwrap_err();
+        assert_eq!((e.kind, e.by), ("symlink_loop", By::Agent));
+        let e = r.read("/home/user/Documents", &Limits::default()).unwrap_err();
+        assert_eq!((e.kind, e.by), ("is_a_directory", By::Agent));
+        fs::remove_file(doc.join("big")).unwrap();
+        for i in 0..12 {
+            fs::write(doc.join(format!("f{i}")), "x").unwrap();
+        }
+        let e = r.tree(&["/home/user".into()], &[], &small).unwrap_err();
+        assert_eq!((e.kind, e.by), ("too_many_files", By::Agent));
+        fs::write(doc.join("big"), vec![0u8; 1024]).unwrap();
+        let e = r.tree(&["/home/user".into()], &[], &Limits { max_bytes: 1000, max_files: 100 }).unwrap_err();
+        assert_eq!((e.kind, e.by), ("too_large", By::Agent));
+    }
+
+    #[test]
+    fn tree_hashes_files_records_links_and_never_opens_a_fifo_or_follows_a_directory_link() {
+        let (d, r) = root();
+        let home = d.path().join("home/user");
+        fs::create_dir_all(home.join(".cache/x")).unwrap();
+        fs::write(home.join(".cache/x/c"), "c").unwrap();
+        mkfifo(&home.join("Documents/pipe"));
+        symlink("/etc", home.join("etc-link")).unwrap();
+        fs::hard_link(home.join("Documents/a.txt"), d.path().join("etc/a-hardlink")).unwrap();
+        let t = r.tree(&["/home/user".into()], &["/home/user/.cache".into(), "*.lock".into()], &Limits::default()).unwrap();
+        let sha_a = hex::encode(Sha256::digest(b"a"));
+        assert_eq!(t.files.get("/home/user/Documents/a.txt"), Some(&sha_a));
+        assert_eq!(t.files.get("/home/user/Documents/pipe").map(|s| s.as_str()), Some("fifo:"));
+        assert_eq!(t.files.get("/home/user/etc-link").map(|s| s.as_str()), Some("symlink:/etc"));
+        assert!(!t.files.keys().any(|k| k.contains(".cache") || k.contains("hostname")), "{:?}", t.files);
+        assert_eq!(t.hardlinked, vec!["/home/user/Documents/a.txt".to_string()]);
+        assert_eq!(r.stat("/home/user/Documents/a.txt").unwrap().unwrap().nlink, 2);
+        let l = r.list("/home/user", &Limits::default()).unwrap().unwrap();
+        assert_eq!(l, vec![(".cache".to_string(), "dir"), ("Documents".to_string(), "dir"), ("etc-link".to_string(), "symlink")]);
+    }
+
+    #[test]
+    fn a_freeze_timeout_is_the_agents_only_with_a_task_in_uninterruptible_sleep() {
+        let d = Duration::from_secs(10);
+        let e = freeze_timeout(&[(10, 'S'), (11, 'D'), (12, 'R')], d);
+        assert_eq!((e.kind, e.by), ("freeze_timeout", By::Agent));
+        assert!(e.detail.contains("11"));
+        let e = freeze_timeout(&[(10, 'S'), (12, 'R')], d);
+        assert_eq!((e.kind, e.by), ("freeze_timeout", By::Host));
+        assert_eq!(freeze_timeout(&[], d).by, By::Host);
+    }
+
+    #[test]
+    fn task_states_reads_every_thread_of_the_cgroup_tree() {
+        let cg = tempfile::tempdir().unwrap();
+        let pr = tempfile::tempdir().unwrap();
+        fs::create_dir_all(cg.path().join("leaf")).unwrap();
+        fs::write(cg.path().join("cgroup.threads"), "5\n").unwrap();
+        fs::write(cg.path().join("leaf/cgroup.threads"), "6\n7\n").unwrap();
+        for (t, s) in [(5, "S"), (6, "D"), (7, "R")] {
+            fs::create_dir_all(pr.path().join(t.to_string())).unwrap();
+            fs::write(pr.path().join(t.to_string()).join("stat"), format!("{t} (a b) c) {s} 1 2 3")).unwrap();
+        }
+        let mut st = task_states(cg.path(), pr.path());
+        st.sort();
+        assert_eq!(st, vec![(5, 'S'), (6, 'D'), (7, 'R')]);
+    }
+
+    #[test]
+    fn start_ticks_counts_fields_after_the_comm() {
+        let pr = tempfile::tempdir().unwrap();
+        fs::create_dir_all(pr.path().join("9")).unwrap();
+        let mut f: Vec<String> = (3..=30).map(|i| i.to_string()).collect();
+        f[19] = "777".into(); // field 22
+        fs::write(pr.path().join("9/stat"), format!("9 (we) ird) {}", f.join(" "))).unwrap();
+        assert_eq!(start_ticks(pr.path(), 9).as_deref(), Some("777"));
+        assert_eq!(start_ticks(pr.path(), 10), None);
+    }
+
+    #[test]
+    fn fnmatch_is_pythons() {
+        assert!(fnmatch("*/.~lock.*#", "/home/user/Documents/.~lock.a.xlsx#"));
+        assert!(fnmatch("~/.cache", "~/.cache"));
+        assert!(fnmatch("/home/user/.config/x/*", "/home/user/.config/x/a/b"));
+        assert!(fnmatch("root-*.log", "root-04d7.log"));
+        assert!(fnmatch("f[0-9]", "f7") && !fnmatch("f[!0-9]", "f7") && fnmatch("a?c", "abc"));
+        assert!(!fnmatch("*.lock", "a.locks"));
+    }
+}

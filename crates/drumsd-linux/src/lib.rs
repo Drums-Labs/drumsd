@@ -13,6 +13,7 @@ pub mod forget;
 pub mod guest;
 pub mod hook;
 pub mod idrange;
+pub mod oob;
 pub mod pidfd;
 pub mod procfs;
 pub mod procview;
