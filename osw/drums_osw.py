@@ -341,32 +341,96 @@ def is_lab_task(task) -> bool:
     return isinstance(task.get("evaluator"), dict) and task["evaluator"].get("func") == VERIFIER_FUNC
 
 
-class Ctx:
-    """What a lab verifier sees of the episode's desktop. Everything goes through the slot's own guest server, so a
-    verifier reads exactly the desktop it scores (and runs commands there as the desktop user, never as root)."""
+class OobReadError(Exception):
+    """An out-of-band read failed (docs/design/out-of-band-reads.md). `by` is "agent" (an input the episode controls:
+    a FIFO at the path, a file past the limit, a symlink loop) or "host" (an infrastructure fault)."""
 
-    def __init__(self, host, port, task, options, workdir, timeout=120):
+    def __init__(self, err: dict):
+        self.kind, self.by, self.detail = err.get("kind"), err.get("by"), err.get("detail")
+        super().__init__(f"{self.kind} ({self.by}): {self.detail}")
+
+
+class Ctx:
+    """What a lab verifier sees of the episode's desktop. With `state_url` (drumsd's osw.out_of_band_reads), files are
+    read by drumsd from the env's own root while the episode is frozen: nothing the agent left running can answer,
+    swap or hide them. Commands, and file reads without it, go through the slot's own guest server, as the desktop
+    user (never root); those are in band and counted (`inband`)."""
+
+    def __init__(self, host, port, task, options, workdir, timeout=120, state_url=None):
         self.base = f"http://{host}:{port}"
         self.task, self.options, self.workdir, self.timeout = task, options, workdir, timeout
+        self.state_url = state_url
+        self.inband = 0
+        self.agent_read_error = None   # the first read the agent's input broke, even if the checker swallowed it
+
+    def _state(self, body: dict) -> dict:
+        import requests
+        r = requests.post(self.state_url, json=body, timeout=self.timeout)
+        r.raise_for_status()
+        v = r.json()
+        if v.get("ok"):
+            return v
+        err = v.get("read_error")
+        if not err:
+            raise RuntimeError(f"state {body.get('op')}: {v.get('error')}")
+        e = OobReadError(err)
+        if e.by == "agent" and self.agent_read_error is None:
+            self.agent_read_error = err
+        raise e
 
     def read_file(self, path: str):
-        """The file's bytes, or None if it does not exist (HTTP 404). Any other failure raises: a checker error,
-        never a silent 0."""
+        """The file's bytes, or None if it does not exist. Any other failure raises: a checker error, never a silent
+        0 (an out-of-band read the agent's input broke is the attempt's failure whatever the checker does)."""
+        if self.state_url:
+            import base64
+            v = self._state({"op": "read", "path": path})
+            return None if v.get("missing") else base64.b64decode(v["b64"])
         import requests
+        self.inband += 1
         r = requests.post(self.base + "/file", data={"file_path": path}, timeout=self.timeout)
         if r.status_code == 404:
             return None
         r.raise_for_status()
         return r.content
 
+    def stat(self, path: str):
+        """{"kind", "size", "mode", "uid", "gid", "mtime", "nlink"} of the path (a final symlink followed), or None."""
+        if self.state_url:
+            return self._state({"op": "stat", "path": path}).get("stat")
+        self.inband += 1
+        r = self.run(["python3", "-I", "-c", STAT_SCRIPT, path], timeout=60)
+        out = (r.get("output") or "").strip()
+        return json.loads(out) if out and out != "null" else None
+
+    def list_dir(self, path: str):
+        """[{"name", "kind"}] of a directory, sorted, or None if it does not exist."""
+        if self.state_url:
+            v = self._state({"op": "list", "path": path})
+            return None if v.get("missing") else v["entries"]
+        r = self.run(["python3", "-I", "-c", LIST_SCRIPT, path], timeout=60)
+        out = (r.get("output") or "").strip()
+        return json.loads(out) if out and out != "null" else None
+
     def run(self, command, shell: bool = False, timeout: float | None = None) -> dict:
         """Run a command in the desktop as its user; returns {"returncode", "output", "error"} (no exception on a
-        non-zero exit: the exit status is often the answer)."""
+        non-zero exit: the exit status is often the answer). Always in band."""
         import requests
+        self.inband += 1
         r = requests.post(self.base + "/execute", json={"command": command, "shell": shell}, timeout=timeout or self.timeout)
         r.raise_for_status()
         v = r.json()
         return {"returncode": v.get("returncode"), "output": v.get("output", ""), "error": v.get("error", "")}
+
+
+STAT_SCRIPT = (
+    "import json,os,stat,sys\ntry:\n m=os.stat(sys.argv[1])\nexcept FileNotFoundError:\n print('null');sys.exit(0)\n"
+    "k={stat.S_IFREG:'file',stat.S_IFDIR:'dir',stat.S_IFIFO:'fifo',stat.S_IFSOCK:'socket',stat.S_IFCHR:'char',stat.S_IFBLK:'block'}"
+    ".get(stat.S_IFMT(m.st_mode),'other')\nprint(json.dumps({'kind':k,'size':m.st_size,'mode':m.st_mode&0o7777,'uid':m.st_uid,"
+    "'gid':m.st_gid,'mtime':int(m.st_mtime),'nlink':m.st_nlink}))")
+LIST_SCRIPT = (
+    "import json,os,sys\np=sys.argv[1]\nif not os.path.isdir(p):\n print('null');sys.exit(0)\n"
+    "k=lambda e:'symlink' if e.is_symlink() else 'dir' if e.is_dir() else 'file' if e.is_file() else 'other'\n"
+    "print(json.dumps(sorted(({'name':e.name,'kind':k(e)} for e in os.scandir(p)),key=lambda x:x['name'])))")
 
 
 def load_verifier(vdir: str, name: str):
@@ -491,8 +555,41 @@ def run_lab_verifier(env, task, req) -> dict:
             raise RuntimeError("Postconfig setup failed")
     fn = lab_function(req, ev.get("verifier"), ev.get("function"), ev.get("verifier_sha256"), task)
     env.lab_fn = fn
-    ctx = Ctx(req["host"], req["server_port"], task, ev.get("options") or {}, env.cache_dir)
-    return call_checker(fn, ev, ctx, ev.get("options") or {})
+    ctx = Ctx(req["host"], req["server_port"], task, ev.get("options") or {}, env.cache_dir, state_url=req.get("state_url"))
+    env.lab_ctx = ctx
+    return checked_call(fn, ev, ctx, ev.get("options") or {})
+
+
+def checked_call(fn, ev, ctx, options):
+    """call_checker, where an out-of-band read the agent's input broke is the attempt's failure (0), whatever the
+    checker made of it; a host fault still raises (a checker error, never a score)."""
+    try:
+        score, info = call_checker(fn, ev, ctx, options)
+    except OobReadError as e:
+        if e.by != "agent":
+            raise
+        return 0.0, {"read_error": {"kind": e.kind, "by": e.by, "detail": e.detail}}
+    if ctx.agent_read_error is not None:        # swallowed by the checker: still the agent's failure
+        return 0.0, {**(info or {}), "read_error": ctx.agent_read_error}
+    return score, info
+
+
+def reads_of(env, req) -> dict:
+    """How the primary checker read the end state: out of band only when every read went through drumsd's state
+    capability and it ran no command in the desktop (docs/design/out-of-band-reads.md)."""
+    fn, ctx = getattr(env, "lab_fn", None), getattr(env, "lab_ctx", None)
+    if getattr(fn, "remote", False):
+        last = getattr(fn, "last", None) or {}
+        out = {"reads": last.get("reads") or "in_band", "in_band": last.get("in_band_runs")}
+        if last.get("read_error"):
+            out["read_error"] = last["read_error"]
+        return out
+    if ctx is None:
+        return {"reads": "in_band", "in_band": None}       # an OSWorld evaluator: its getters use the guest server
+    out = {"reads": "out_of_band" if req.get("state_url") and ctx.inband == 0 else "in_band", "in_band": ctx.inband}
+    if ctx.agent_read_error:
+        out["read_error"] = ctx.agent_read_error
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ reward audit
@@ -730,7 +827,8 @@ def audit_evaluate(env, task, req, score, err, t_first) -> dict:
     if err is not None:
         flags.append("checker_timeout" if isinstance(err, CheckerTimeout) else "checker_crash")
     lab = is_lab_task(task)
-    ctx = Ctx(req["host"], req["server_port"], task, ev.get("options") or {}, env.cache_dir) if lab or ev.get("scope") else None
+    ctx = Ctx(req["host"], req["server_port"], task, ev.get("options") or {}, env.cache_dir,
+              state_url=req.get("state_url")) if lab or ev.get("scope") else None
     # recheck: the same checker again on the same state
     if err is None and (ev.get("audit_recheck", True) is not False):
         if lab or not ev.get("postconfig"):
@@ -738,7 +836,7 @@ def audit_evaluate(env, task, req, score, err, t_first) -> dict:
             try:
                 if lab:
                     fn = lab_function(req, ev.get("verifier"), ev.get("function"), ev.get("verifier_sha256"), task)
-                    s2, _ = call_checker(fn, ev, ctx, ev.get("options") or {})
+                    s2, _ = checked_call(fn, ev, ctx, ev.get("options") or {})
                 else:
                     s2 = float(with_deadline(checker_deadline(ev), env._evaluate))
                 a["recheck"] = {"ran": True, "score": s2, "agree": s2 == score, "seconds": round(time.monotonic() - t0, 3)}
@@ -849,6 +947,11 @@ def run_verb(verb, env, task, staged, t0, req=None) -> dict:
         audit = audit_evaluate(env, task, req, score, exc, t_first)
     except Exception as e:  # noqa: BLE001 - the audit never turns a score into an error
         audit = {"version": AUDIT_VERSION, "error": f"{type(e).__name__}: {e}"[:300], "flags": ["audit_error"]}
+    try:
+        audit.update(reads_of(env, req))
+    except Exception as e:  # noqa: BLE001
+        audit["reads"] = "in_band"
+        audit["reads_error"] = f"{type(e).__name__}: {e}"[:200]
     out = {"ok": True, "score": score, "checker_error": err,
            "seconds": round(time.monotonic() - t0, 3), "osworld_commit": OSWORLD_COMMIT,
            "postconfig_ran": bool(ev.get("postconfig")), "audit": audit}

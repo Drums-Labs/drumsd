@@ -121,8 +121,13 @@ impl Manager {
             cgroup_parent: vc.cgroup_parent.clone().unwrap_or_else(|| cgroup::pool().join("drums-verify")),
             run_dir: vc.run_dir.clone(),
         };
-        let desktop = vsandbox::GuestDesktop { port: self.cfg.port_base + target.num as u16 };
-        let v = tokio::task::spawn_blocking(move || vsandbox::run(&confine, &spec, &desktop)).await.map_err(e500)?;
+        let guest = vsandbox::GuestDesktop { port: self.cfg.port_base + target.num as u16 };
+        // out of band when the host reads that way: files from the env's root while it is frozen, commands in band
+        let desktop: Box<dyn vsandbox::Desktop> = match self.oob_env(&target)? {
+            Some(env) => Box::new(drumsd_linux::oob::OobDesktop { env, guest }),
+            None => Box::new(guest),
+        };
+        let v = tokio::task::spawn_blocking(move || vsandbox::run(&confine, &spec, desktop.as_ref())).await.map_err(e500)?;
         let class = v["error_class"].as_str().unwrap_or("unknown").to_string();
         self.metrics.inc("drumsd_verifier_runs_total", &[("error_class", class.as_str())], 1.0);
         self.event(json!({"verifier_run": {"slot_num": target.num, "sha256": sha, "error_class": class, "seconds": v["seconds"], "cpu_s": v.get("cpu_s"), "memory_peak_mib": v.get("memory_peak_mib")}}));

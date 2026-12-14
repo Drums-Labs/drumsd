@@ -463,6 +463,9 @@ async fn release(State(m): S, Path(id): Path<String>) -> J {
 async fn provision_step(State(m): S, Path(token): Path<String>, Json(body): Json<Value>) -> J {
     Ok(Json(m.provision_step(&token, body).await?))
 }
+async fn provision_state(State(m): S, Path(token): Path<String>, Json(body): Json<Value>) -> J {
+    Ok(Json(m.provision_state(&token, body).await?))
+}
 async fn sandbox_verify(State(m): S, Path(token): Path<String>, Json(body): Json<Value>) -> J {
     Ok(Json(m.sandbox_verify(&token, body).await?))
 }
@@ -522,6 +525,7 @@ pub fn router(m: Arc<Manager>) -> Router {
         .route("/v1/verifiers/:sha256", get(get_verifier).delete(delete_verifier))
         .route("/provision/:token/setup/execute", post(provision_step))
         .route("/provision/:token/verifier", post(sandbox_verify))
+        .route("/provision/:token/state", post(provision_state))
         .layer(middleware::from_fn_with_state(m.clone(), auth))
         // outermost: auth and its lease touches run with the operation, also after the client is gone
         .layer(middleware::from_fn(run_to_completion))

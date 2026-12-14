@@ -49,6 +49,14 @@ def expense_ok(ctx, amount_cents):
     p = os.path.join(ctx.workdir, "a.db"); open(p, "wb").write(data)
     n = sqlite3.connect(p).execute("SELECT count(*) FROM expenses WHERE amount_cents=?", (amount_cents,)).fetchone()[0]
     return {"score": float(n == 1), "info": {"rows": n}}
+def read_path(ctx, path):
+    return 1.0 if ctx.read_file(path) is not None else 0.0
+def swallow(ctx):
+    try:
+        ctx.read_file("/home/user/pipe")
+    except Exception:
+        pass
+    return 1.0
 def via_run(ctx):
     return 1.0 if ctx.run(["test", "-f", "/x"])["returncode"] == 0 else 0.0
 def boolean(ctx):
@@ -95,6 +103,10 @@ def slow_reraises(ctx):
 '''
 
 
+STATE_ERRORS = {"/home/user/pipe": {"kind": "not_regular", "by": "agent", "detail": "a fifo"},
+                "/home/user/host-fault": {"kind": "init_gone", "by": "host", "detail": "gone"}}
+
+
 class Guest(BaseHTTPRequestHandler):
     files, calls, scope, scans = {}, [], {}, []
 
@@ -111,6 +123,18 @@ class Guest(BaseHTTPRequestHandler):
                 return self._send(500, b"server error")
             data = Guest.files.get(path)
             return self._send(200, data) if data is not None else self._send(404, b"not found")
+        if self.path == "/state":                 # drumsd's out-of-band state capability, as the helper sees it
+            import base64
+            q = json.loads(body)
+            p = q.get("path")
+            if p in STATE_ERRORS:
+                v = {"ok": False, "error": "x", "read_error": STATE_ERRORS[p]}
+            elif q["op"] == "read":
+                d = Guest.files.get(p)
+                v = {"ok": True, "missing": True} if d is None else {"ok": True, "b64": base64.b64encode(d).decode()}
+            else:
+                v = {"ok": False, "error": f"unknown op {q['op']}"}
+            return self._send(200, json.dumps(v).encode())
         if self.path == "/execute":
             cmd = json.loads(body)["command"]
             if isinstance(cmd, list) and cmd[:3] == ["python3", "-I", "-c"] and cmd[3] == osw.SCOPE_SCAN:
@@ -171,8 +195,35 @@ class LabVerifier(unittest.TestCase):
                 "vlc_port": None, "cache_dir": os.path.join(self.tmp.name, "cache"), "osworld_dir": self.osd,
                 "verifiers_dir": vdir or self.vdir}
 
-    def evaluate(self, task, vdir=None, extra=None):
-        return osw.run_request("evaluate", {**self.req(task, vdir), "extra": extra})
+    def evaluate(self, task, vdir=None, extra=None, state=False):
+        st = {"state_url": f"http://127.0.0.1:{self.srv.server_address[1]}/state"} if state else {}
+        return osw.run_request("evaluate", {**self.req(task, vdir), "extra": extra, **st})
+
+    def test_out_of_band_reads_score_from_the_state_capability_and_say_so(self):
+        Guest.calls = []
+        r = self.evaluate(lab_task("expense_ok", amount_cents=8450), state=True)
+        self.assertEqual((r["score"], r["checker_error"]), (1.0, None), r)
+        self.assertEqual((r["audit"]["reads"], r["audit"]["in_band"]), ("out_of_band", 0))
+        self.assertFalse([c for c in Guest.calls if c[0] == "/file"], "no read went through the desktop's guest server")
+        # without the capability: in band, as before
+        r = self.evaluate(lab_task("expense_ok", amount_cents=8450))
+        self.assertEqual((r["score"], r["audit"]["reads"]), (1.0, "in_band"))
+        # a command in the desktop makes the read in band, and is counted
+        r = self.evaluate(lab_task("via_run"), state=True)
+        self.assertEqual((r["audit"]["reads"], r["audit"]["in_band"]), ("in_band", 1))
+
+    def test_a_read_the_agents_input_broke_is_a_failure_and_a_host_fault_is_a_checker_error(self):
+        r = self.evaluate(lab_task("read_path", path="/home/user/pipe"), state=True)
+        self.assertEqual((r["score"], r["checker_error"]), (0.0, None), r)
+        self.assertEqual(r["info"]["read_error"]["kind"], "not_regular")
+        self.assertEqual(r["audit"]["read_error"]["by"], "agent")
+        self.assertNotIn("nondeterministic", r["audit"]["flags"], "the recheck reads the same failure")
+        r = self.evaluate(lab_task("swallow"), state=True)       # a checker that swallows it: still a failure
+        self.assertEqual((r["score"], r["info"]["read_error"]["by"]), (0.0, "agent"), r)
+        r = self.evaluate(lab_task("read_path", path="/home/user/host-fault"), state=True)
+        self.assertIsNone(r["score"], r)
+        self.assertIn("init_gone", r["checker_error"])
+        self.assertNotIn("read_error", r["audit"])
 
     def test_setup_of_a_lab_task_runs_its_config_without_resolving_the_func_in_osworlds_metrics(self):
         r = osw.run_request("setup", self.req(lab_task("expense_ok", amount_cents=8450)))

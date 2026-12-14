@@ -24,7 +24,10 @@ r.audit["recheck"]        # {"ran": True, "score": 1.0, "agree": True, "seconds"
   bounds the whole call). Over the deadline is a checker error of class `timeout`, never a score.
 - The scope scan is a reward-hacking **signal**, not a security boundary: it runs with the desktop user's rights and
   ignores LibreOffice lock files and `__pycache__`.
-- Metrics: `drumsd_audit_total{trusted}`, `drumsd_audit_flag_total{flag}`.
+- `reads`: `out_of_band` when every file the checker read came from drumsd's out-of-band reader and it ran no
+  command in the desktop, else `in_band` (with `in_band`, the count of in-band calls). `read_error`: the first read the
+  agent's input broke ([design/out-of-band-reads.md](design/out-of-band-reads.md)).
+- Metrics: `drumsd_audit_total{trusted}`, `drumsd_audit_flag_total{flag}`, `drumsd_oob_reads_total{op,error_by}`.
 
 ### Scope mode `expect_only`: every side effect
 
