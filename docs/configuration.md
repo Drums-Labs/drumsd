@@ -42,6 +42,7 @@ fields, from [`crates/drumsd/src/config.rs`](../crates/drumsd/src/config.rs). "R
 | `nested_pidns` | `false` | pass `--nested-pidns` on restore (sandboxed apps that nest pid/user/net namespaces) |
 | `criu_log_level` | `3` | CRIU log level for dumps, restores and template servers (3 or 4) |
 | `crash_watch` | `true` | the `no_app_crash` gate: watch kernel process events for crash-signal exits; drumsd refuses to start if it cannot open the watch |
+| `crash_env_defects` | the image's known defects | `[{"process", "reason", "link"}]`: a crash of one of these exact processes is the host's, never the agent's, and is labelled `env_defect:<process>` ([validity.md](validity.md)); `[]` turns it off |
 | `osw` | `null` | OSWorld task setup and checkers (block below); without it, tasks and `verify` are unavailable |
 | `enforce_step_arg_limit` | `false` | refuse (400 `step_arg_too_long`) an action or task over the step-argument limit (see API); off, it is recorded only |
 | `host_usd_per_hour` | `0.0` | the host's price, for the cost metrics; 0 = cost not reported |

@@ -7,6 +7,10 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Known env image defects: `crash_env_defects`.** A crash of a listed process is the host's (`invalid_by: "host"`),
+  never the agent's. Each entry names the exact process (kernel comm), a reason and the link that tracks the fix.
+  verify names it (`env_defects`: `env_defect:<process>`, reason, link) and the audit lists it. The default lists
+  `gnome-control-c`: Settings segfaults at launch in `osworld-ubuntu`, with no UPower daemon (#62).
 - **Verify says whose an invalid episode is: `invalid_by` ("agent" or "host").** An app crash attributed to the
   episode's tree between its first action and the start of verify is the agent's. It should be scored as a failed
   attempt, not dropped or retried. Every other cause is the host's. drumsd records each episode's first action time
