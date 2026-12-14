@@ -75,6 +75,16 @@ At the end it prints the URL (`http://127.0.0.1:7070`) and where the API token i
 The token is never printed. Every input is pinned in `install/lock.json` and checked; the first mismatch stops the
 install. Log: `/var/log/drums-install.log`. Running `install.sh` again is safe (it reuses what is already there).
 
+**Upgrading** a host is the same command, run from a newer release. It does the following:
+
+- **Keeps your config.** `/etc/drums/drumsd.json` and `rootfs-config.json` stay as they are, with your restore
+  permits, price, ports and the root desktops boot from. Only the keys that name the release's own files are
+  updated, and the log names each key that changed. `--regenerate-config` writes both files from scratch instead.
+- **Attaches your image layer.** If the host has an image layer (a small qcow2 backed by the pinned base image, set up
+  in `/etc/drums/image-layer.env`), the installer attaches it with `install/attach-layer.sh` before it inspects the
+  root, and installs `drums-image-layer.service` so a reboot attaches it again.
+- **Re-provisions the clean checkpoint.** Desktops running at the time are lost, so upgrade only when none are running.
+
 The API listens on 127.0.0.1. From your laptop, tunnel it:
 
 ```bash

@@ -1,0 +1,11 @@
+[Unit]
+Description=Drums boot: attach the osworld-ubuntu image layer read-only (after the base image, before drumsd)
+Requires=drums-boot.service
+After=drums-boot.service
+Before=drumsd.service drums-origin.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/drums/attach-layer.sh
+[Install]
+WantedBy=multi-user.target
