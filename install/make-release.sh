@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# make-release.sh OUT_DIR  -- on a machine with the four repos: a self-contained release for install.sh.
+# make-release.sh [--allow-unmerged REASON] OUT_DIR  -- on a machine with the four repos: a self-contained release for install.sh.
+# Only merged main is released: the commit must be on origin/main (fetched first), and the drumsd bundle carries main
+# (as refs/heads/release-main) next to the release head so install.sh can check the same. --allow-unmerged builds a release from
+# another commit (a test build, never for a host without the owner's explicit OK): it is announced on stderr, the
+# reason goes into the release as UNMERGED, and install.sh still refuses it without its own --allow-unmerged-release.
 #   DRUMS_CRIU=path/to/drums-criu  DRUMS_SDK=path/to/drums-python-sdk (Drums-Labs/drums-python-sdk)
 # The release holds install.sh, install/ (lock, hashed Python lock, bring-up), python/ (the runtime's Python side),
 # LICENSE, NOTICE and THIRD_PARTY_LICENSES, git bundles of drumsd (this commit) and drums-criu (the commit pinned in
@@ -8,10 +12,22 @@
 # (README.md, CHANGELOG.md, docs/ incl. docs/install.md and docs/release-notes/, examples/, api/openapi.json), RELEASE_COMMIT and SHA256SUMS.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
+UNMERGED=""
+if [ "${1:-}" = "--allow-unmerged" ]; then UNMERGED="${2:?--allow-unmerged needs a reason}"; shift 2; fi
 OUT="$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)"
 CRIU="${DRUMS_CRIU:?set DRUMS_CRIU}"; SDK="${DRUMS_SDK:?set DRUMS_SDK}"
 [ -z "$(git -C "$HERE" status --porcelain --untracked-files=no)" ] || { echo "drumsd tree has uncommitted changes" >&2; exit 1; }
 C=$(git -C "$HERE" rev-parse HEAD)
+git -C "$HERE" fetch -q origin "+refs/heads/main:refs/remotes/origin/main" || { echo "cannot fetch origin/main to check the commit was merged" >&2; exit 1; }
+MAIN=$(git -C "$HERE" rev-parse refs/remotes/origin/main)
+if ! bash "$HERE/install/on-main.sh" "$HERE" "$C" "$MAIN"; then
+  if [ -z "$UNMERGED" ]; then echo "refusing to release $C: it is not on main (merge it first)" >&2; exit 1; fi
+  { echo "################################################################################"
+    echo "# UNMERGED RELEASE of $C (not on main $MAIN)"
+    echo "# reason: $UNMERGED"
+    echo "# install.sh refuses it without --allow-unmerged-release. Not for a host without the owner's OK."
+    echo "################################################################################"; } >&2
+fi
 lk() { python3 -c "import json; print(json.load(open('$HERE/install/lock.json'))['sources']['$1']['commit'])"; }
 for pair in "$CRIU:$(lk drums-criu)" "$SDK:$(lk drums-sdk)"; do
   git -C "${pair%%:*}" cat-file -e "${pair#*:}^{commit}" || { echo "${pair%%:*} lacks ${pair#*:}" >&2; exit 1; }
@@ -38,12 +54,17 @@ for name, v in json.load(open(f"{r}/install/lock.json"))["verifiers"].items():
         sys.exit(f"lab verifier {name}: {v['path']} is {got}, install/lock.json says {v['sha256']}")
 PY
 echo "$C" > "$R/RELEASE_COMMIT"
-bundle() { # bundle REPO NAME COMMIT
-  git -C "$1" branch -f "release-$2" "$3" >/dev/null
-  git -C "$1" bundle create -q "$R/sources/$2.bundle" "release-$2"
-  git -C "$1" branch -D "release-$2" >/dev/null
+[ -z "$UNMERGED" ] || printf 'commit %s is not on main %s\nreason: %s\n' "$C" "$MAIN" "$UNMERGED" > "$R/UNMERGED"
+bundle() { # bundle REPO NAME COMMIT [EXTRA_REF...]
+  local repo=$1 name=$2 commit=$3; shift 3
+  git -C "$repo" branch -f "release-$name" "$commit" >/dev/null
+  git -C "$repo" bundle create -q "$R/sources/$name.bundle" "release-$name" "$@"
+  git -C "$repo" branch -D "release-$name" >/dev/null
 }
-bundle "$HERE" drumsd "$C"
+# drumsd's bundle also carries main as fetched above (head release-main): install.sh checks the release commit is on it
+git -C "$HERE" branch -f release-main "$MAIN" >/dev/null
+bundle "$HERE" drumsd "$C" release-main
+git -C "$HERE" branch -D release-main >/dev/null
 bundle "$CRIU" drums-criu "$(lk drums-criu)"
 # the wheel from the pinned SDK commit, not the clone's working tree
 S=$(mktemp -d); trap 'rm -rf "$S"' EXIT

@@ -7,11 +7,13 @@ it again before anything is uploaded. Exit 0 = clean, 1 = refused (every reason 
 What a release may hold (and nothing else):
   * one top directory drums-release-<12 hex>/ with only these entries: install.sh, install/, python/, README.md,
     CHANGELOG.md, docs/, examples/, api/, verifiers/, sources/, sdk/, LICENSE, NOTICE, THIRD_PARTY_LICENSES,
-    RELEASE_COMMIT, SHA256SUMS (LICENSE, NOTICE and THIRD_PARTY_LICENSES are required);
+    RELEASE_COMMIT, SHA256SUMS, and UNMERGED only in a release built with --allow-unmerged (LICENSE, NOTICE and
+    THIRD_PARTY_LICENSES are required);
   * sources/ holds exactly drumsd.bundle and drums-criu.bundle. Any other bundle refuses: v0.2.1 shipped a private
     repository's full history as sources/drums-lab.bundle, and this check exists so that can't happen again;
-  * each bundle has exactly one head, refs/heads/release-<name>. The drumsd bundle's head is RELEASE_COMMIT and its
-    root is drumsd's root commit; the drums-criu bundle contains upstream CRIU v4.3, the fork's base. A bundle of
+  * the drums-criu bundle has exactly one head, refs/heads/release-drums-criu. The drumsd bundle has exactly two:
+    refs/heads/release-drumsd, which is RELEASE_COMMIT, and refs/heads/release-main, drumsd's main when the release was
+    cut; RELEASE_COMMIT must be on that main unless the release has UNMERGED. Its root is drumsd's root commit; the drums-criu bundle contains upstream CRIU v4.3, the fork's base. A bundle of
     another repository under one of these names refuses;
   * sdk/ holds exactly one py3-none-any wheel;
   * only regular files and directories (no links, devices, absolute or .. paths), and SHA256SUMS matches.
@@ -39,7 +41,7 @@ import tempfile
 import zipfile
 
 TOP_ALLOWED = {"install.sh", "install", "python", "README.md", "CHANGELOG.md", "docs", "examples", "api", "verifiers",
-               "sources", "sdk", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "RELEASE_COMMIT", "SHA256SUMS"}
+               "sources", "sdk", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "RELEASE_COMMIT", "SHA256SUMS", "UNMERGED"}
 TOP_REQUIRED = {"install.sh", "install", "python", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "RELEASE_COMMIT",
                 "SHA256SUMS", "sources", "sdk"}
 BUNDLES = {"drumsd.bundle", "drums-criu.bundle"}
@@ -95,23 +97,28 @@ def git(*args: str, cwd: str | None = None) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
 
-def check_bundle(path: str, name: str, release_commit: str, problems: list, drumsd_root: str, criu_base: str) -> None:
+def check_bundle(path: str, name: str, release_commit: str, problems: list, drumsd_root: str, criu_base: str,
+                 unmerged: bool = False) -> None:
     heads = [ln.split() for ln in git("bundle", "list-heads", path).splitlines() if ln.strip()]
-    refs = sorted(r for _, r in heads)
-    want = f"refs/heads/release-{name}"
-    if refs != [want]:
-        problems.append(f"sources/{name}.bundle: heads {refs}, want exactly [{want}]")
+    by_ref = {r: c for c, r in heads}
+    want = sorted([f"refs/heads/release-{name}"] + (["refs/heads/release-main"] if name == "drumsd" else []))
+    if sorted(by_ref) != want:
+        problems.append(f"sources/{name}.bundle: heads {sorted(by_ref)}, want exactly {want}")
         return
-    head = heads[0][0]
+    head = by_ref[f"refs/heads/release-{name}"]
     with tempfile.TemporaryDirectory() as d:
         git("clone", "-q", "--bare", path, d)
         if name == "drumsd":
             if head != release_commit:
                 problems.append(f"sources/drumsd.bundle: head {head} is not RELEASE_COMMIT {release_commit}")
-            roots = git("rev-list", "--max-parents=0", head, cwd=d).split()
+            main = by_ref["refs/heads/release-main"]
+            on_main = subprocess.run(["git", "merge-base", "--is-ancestor", head, main], cwd=d).returncode == 0
+            if not on_main and not unmerged:
+                problems.append(f"sources/drumsd.bundle: RELEASE_COMMIT {head} is not on main {main} (and the release is not marked UNMERGED)")
+            roots = sorted(set(git("rev-list", "--max-parents=0", head, main, cwd=d).split()))
             if roots != [drumsd_root]:
                 problems.append(f"sources/drumsd.bundle: root commit {roots} is not drumsd's ({drumsd_root})")
-            rng = [head]
+            rng = [head, main]
         else:
             if subprocess.run(["git", "merge-base", "--is-ancestor", criu_base, head], cwd=d).returncode != 0:
                 problems.append(f"sources/drums-criu.bundle: does not contain CRIU v4.3 ({criu_base[:12]})")
@@ -184,7 +191,7 @@ def check(tb: str, drumsd_root: str = DRUMSD_ROOT, criu_base: str = CRIU_BASE) -
                 p = os.path.join(d, b)
                 with open(p, "wb") as f:
                     f.write(files[f"sources/{b}"])
-                check_bundle(p, b[:-len(".bundle")], release_commit, problems, drumsd_root, criu_base)
+                check_bundle(p, b[:-len(".bundle")], release_commit, problems, drumsd_root, criu_base, "UNMERGED" in files)
     return problems
 
 

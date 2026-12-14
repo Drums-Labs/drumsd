@@ -36,10 +36,16 @@ def repo(d, files):
     return d
 
 
-def bundle(src, name, out):
+def bundle(src, name, out, main="main", heads=None):
+    """As make-release.sh: release-<name> at HEAD; drumsd's bundle also carries release-main at `main`."""
     git(src, "branch", "-f", f"release-{name}", "HEAD")
-    git(src, "bundle", "create", "-q", out, f"release-{name}")
+    refs = heads if heads is not None else [f"release-{name}"] + (["release-main"] if name == "drumsd" else [])
+    if "release-main" in refs:
+        git(src, "branch", "-f", "release-main", main)
+    git(src, "bundle", "create", "-q", out, *refs)
     git(src, "branch", "-D", f"release-{name}")
+    if "release-main" in refs:
+        git(src, "branch", "-D", "release-main")
 
 
 def wheel(path, files=None):
@@ -119,6 +125,23 @@ class CheckReleaseTests(unittest.TestCase):
         lab = repo(os.path.join(self.tmp.name, "lab"), [("x", "private\n")])
         bundle(lab, "drumsd", os.path.join(self.f.r, "sources", "drumsd.bundle"))
         self.assertRefused("is not RELEASE_COMMIT")
+
+    def test_a_commit_not_on_main_is_refused(self):
+        git(self.f.drumsd, "checkout", "-q", "-b", "topic")
+        with open(os.path.join(self.f.drumsd, "c.txt"), "w") as fh:
+            fh.write("branch\n")
+        git(self.f.drumsd, "add", "c.txt")
+        git(self.f.drumsd, "commit", "-q", "-m", "branch")
+        self.f.write("RELEASE_COMMIT", git(self.f.drumsd, "rev-parse", "HEAD") + "\n")
+        bundle(self.f.drumsd, "drumsd", os.path.join(self.f.r, "sources", "drumsd.bundle"))
+        self.assertRefused("is not on main")
+        # a release built with --allow-unmerged says so, and the checker lets it through (install.sh still refuses it)
+        self.f.write("UNMERGED", "commit x is not on main y\nreason: test build\n")
+        self.assertEqual(self.f.check(), [])
+
+    def test_a_drumsd_bundle_without_main_is_refused(self):
+        bundle(self.f.drumsd, "drumsd", os.path.join(self.f.r, "sources", "drumsd.bundle"), heads=["release-drumsd"])
+        self.assertRefused("want exactly ['refs/heads/release-drumsd', 'refs/heads/release-main']")
 
     def test_missing_licence_files_are_refused(self):
         os.remove(os.path.join(self.f.r, "NOTICE"))
