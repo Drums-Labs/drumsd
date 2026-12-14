@@ -84,7 +84,12 @@ jobs:
           DRUMS_SDK: ${{ github.workspace }}/drums-python-sdk
         run: |
           set -euo pipefail
-          drumsd/install/make-release.sh "$RUNNER_TEMP/out"
+          # a tag must be on main; a pull request's build is checked but never published (signing runs on tags only)
+          if [ "${{ github.event_name }}" = push ]; then
+            drumsd/install/make-release.sh "$RUNNER_TEMP/out"
+          else
+            drumsd/install/make-release.sh --allow-unmerged "pull request build, not published" "$RUNNER_TEMP/out"
+          fi
           cd "$RUNNER_TEMP/out"
           tb=$(ls drums-release-*.tar.gz)
           sha256sum "$tb" > "$tb.sha256"
