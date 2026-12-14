@@ -3,7 +3,13 @@
 # image as a clean checkpoint, OSWorld's checkers, and an API token.
 #
 #   sudo ./install.sh [--remote] [--port 7070] [--host-usd-per-hour X] [--state-tmpfs-gib N] [--swap-mib N] [--procview]
-#                     [--trusted-unhardened] [--require-signature]
+#                     [--trusted-unhardened] [--require-signature] [--regenerate-config]
+#
+# Run again on an installed host (an upgrade), it keeps the host's /etc/drums/drumsd.json and rootfs-config.json: their
+# settings (the image layer `lower` points to, restore permits, price, ports) stay, and only the keys that name this
+# release's own files are updated (install/host_config.py; each change is logged). --regenerate-config writes both
+# from scratch instead. A host with /etc/drums/image-layer.env gets its image layer attached (install/attach-layer.sh,
+# drums-image-layer.service) before the root is inspected.
 #
 # Envs run in the HARDENED slot profile by default (docs/security.md): each desktop in its own user namespace (root in it
 # is an unprivileged host uid), no_new_privs, a capability bounding set, a seccomp blocklist and a metadata firewall.
@@ -25,7 +31,7 @@ set -euo pipefail
 
 REL="$(cd "$(dirname "$0")" && pwd)"
 LOCK="$REL/install/lock.json"
-REMOTE=0; PORT=7070; PRICE=""; TMPFS_GIB=""; SWAP_MIB=0; PROCVIEW=0; HARDEN=1; REQSIG=0
+REMOTE=0; PORT=7070; PRICE=""; TMPFS_GIB=""; SWAP_MIB=0; PROCVIEW=0; HARDEN=1; REQSIG=0; REGEN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --remote) REMOTE=1; shift;;
@@ -37,7 +43,8 @@ while [ $# -gt 0 ]; do
     --no-procview) PROCVIEW=0; shift;;       # the default since rc1: envs read the host's memory and CPU files
     --trusted-unhardened) HARDEN=0; shift;;  # trusted-only hosts: no user namespace, seccomp, cap drop or metadata firewall
     --require-signature) REQSIG=1; shift;;   # also check the Sigstore bundle (corruption check: the checker comes from this tarball)
-    -h|--help) sed -n 2,23p "$0"; exit 0;;
+    --regenerate-config) REGEN=1; shift;;    # replace an existing drumsd.json and rootfs-config.json (default: keep the host's settings)
+    -h|--help) sed -n 2,29p "$0"; exit 0;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
 done
@@ -282,8 +289,22 @@ LAB="$O/src/drumsd/python"     # the runtime's Python side (python/README.md), f
 export PYTHONPATH="$LAB" PYTHONDONTWRITEBYTECODE=1
 . "$REL/install/boot.sh"      # drums_attach_image: also cleans a mount record and nbd attachment left by a reboot
 drums_attach_image "$IMG/Ubuntu.qcow2" "$(lk files.osworld_image_qcow2.sha256)" /mnt/osworld "$D/image-mount.json" "$LAB"
+# the root desktops boot from: the base, or the host's image layer over it (image-layer.env), or what the host's
+# rootfs-config.json already says (kept unless --regenerate-config)
+LOWER=/mnt/osworld
+if [ -s "$E/image-layer.env" ]; then
+  install -m 0755 "$REL/install/attach-layer.sh" "$O/attach-layer.sh"
+  LAB="$LAB" IMAGE_SHA256="$(lk files.osworld_image_qcow2.sha256)" "$O/attach-layer.sh" || die "image layer attach ($E/image-layer.env)"
+  LOWER=$(. "$E/image-layer.env"; echo "$LAYER_MOUNT")
+fi
+if [ "$REGEN" = 0 ] && [ -s "$E/rootfs-config.json" ]; then
+  KEPT=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1])).get('lower') or '')" "$E/rootfs-config.json" 2>/dev/null || true)
+  [ -z "$KEPT" ] || LOWER="$KEPT"
+fi
+findmnt -n "$LOWER" >/dev/null || die "$LOWER (the root desktops boot from) is not mounted; for an image layer check $E/image-layer.env, or run with --regenerate-config"
+say "root: $LOWER"
 rm -f "$E/inspection.new.json"
-python3 -m sharedos_rootfs.rootfs_inspect /mnt/osworld --out "$E/inspection.new.json" --mount-state "$D/image-mount.json" > "$D/inspect.log" 2>&1 || { tail -20 "$D/inspect.log"; die "rootfs inspection"; }
+python3 -m sharedos_rootfs.rootfs_inspect "$LOWER" --out "$E/inspection.new.json" --mount-state "$D/image-mount.json" > "$D/inspect.log" 2>&1 || { tail -20 "$D/inspect.log"; die "rootfs inspection"; }
 mv "$E/inspection.new.json" "$E/inspection.json"
 mkdir -p "$D/packages"
 curl -sSfL -o "$D/packages/dummy.deb" "$(lk files.xorg_dummy_deb.url)"
@@ -300,13 +321,24 @@ if [ -z "$PRICE" ]; then
   say "host price: $PRICE USD/h (instance type '${ITYPE:-unknown}', pinned on-demand table; pass --host-usd-per-hour to set yours)"
 fi
 IMGSHA=$(lk files.osworld_image_qcow2.sha256)
-cat > "$E/rootfs-config.json" <<EOF
-{"state_dir": "$D/state", "lower": "/mnt/osworld", "inspection": "$E/inspection.json", "image_sha256": "$IMGSHA",
+# place_config KIND FILE: FILE.new is this release's config. An existing FILE keeps the host's settings (host_config.py)
+# unless --regenerate-config.
+place_config() {
+  if [ "$REGEN" = 0 ] && [ -s "$2" ]; then
+    python3 "$REL/install/host_config.py" "$1" "$2" "$2.new" "$2" || die "$2: cannot keep the host's settings (--regenerate-config replaces it)"
+    rm -f "$2.new"
+  else
+    mv "$2.new" "$2"
+  fi
+}
+cat > "$E/rootfs-config.json.new" <<EOF
+{"state_dir": "$D/state", "lower": "$LOWER", "inspection": "$E/inspection.json", "image_sha256": "$IMGSHA",
  "vcpus": $(lk runtime.vcpus), "memory_mib": $(lk runtime.memory_mib), "screen": "$(lk runtime.screen)", "profile": "gnome_x11",
  "service_base_port": 25000, "guest_service_port": 5000, "display_stage_deb": "$D/packages/dummy.deb",
  "procview_dir": $([ "$PROCVIEW" = 1 ] && echo '"/run/drums/procview"' || echo null),
  "harden": $([ "$HARDEN" = 1 ] && echo true || echo false)}
 EOF
+place_config rootfs "$E/rootfs-config.json"
 [ -s "$E/token" ] || (umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > "$E/token")
 chmod 0600 "$E/token"
 # concurrent CRIU restores: 4 on the 16-vCPU host this was tuned on; one per 4 vCPUs on larger hosts (at 64 vCPU
@@ -318,9 +350,9 @@ LISTEN="127.0.0.1:$PORT"; ALLOW=false
 [ "$REMOTE" = 1 ] && { LISTEN="0.0.0.0:$PORT"; ALLOW=true; }
 OSW_UID=$(id -u drums-osw); OSW_GID=$(id -g drums-osw)
 VER_UID=$(id -u drums-verify); VER_GID=$(id -g drums-verify)
-cat > "$E/drumsd.json" <<EOF
+cat > "$E/drumsd.json.new" <<EOF
 {"listen": "$LISTEN", "allow_remote": $ALLOW, "token_file": "$E/token",
- "state_dir": "$D/state", "journal_dir": "$D/journal", "lower": "/mnt/osworld", "image_sha256": "$IMGSHA",
+ "state_dir": "$D/state", "journal_dir": "$D/journal", "lower": "$LOWER", "image_sha256": "$IMGSHA",
  "py_src": "$LAB", "py_config": "$E/rootfs-config.json", "criu": "$O/criu/bin/criu", "nested_pidns": true,
  "vcpus": $(lk runtime.vcpus), "memory_mib": $(lk runtime.memory_mib), "swap_mib": $SWAP_MIB, "procview_dir": "/run/drums/procview", "port_base": 25000, "guest_port": 5000,
  "extra_ports": [[27500, 9222], [30000, 8080]], "slot_range": [100, 2000], "max_concurrent_restores": $RESTORES,
@@ -330,6 +362,7 @@ cat > "$E/drumsd.json" <<EOF
          "cache_dir": "$D/osw-cache", "uid": $OSW_UID, "gid": $OSW_GID},
  "verifiers": {"store_dir": "/var/lib/drums/verifiers", "uid": $VER_UID, "gid": $VER_GID}}
 EOF
+place_config drumsd "$E/drumsd.json"
 # Per-env memory/CPU view: apps in an env see the env's own memory, swap and CPU count (/proc/meminfo, cpuinfo, stat,
 # swaps, /sys/devices/system/cpu/{online,possible,present} and sysinfo(2)), not the host's. Its FUSE connection is kept
 # in systemd's fd store, so a restart of this service does not break the binds of running envs.
@@ -425,8 +458,13 @@ TimeoutStartSec=1800
 [Install]
 WantedBy=multi-user.target
 EOF
+# a host with an image layer re-attaches it after a reboot, before drumsd and the origin's re-provisioning
+if [ -s "$E/image-layer.env" ]; then
+  install -m 0644 "$REL/install/drums-image-layer.service" /etc/systemd/system/drums-image-layer.service
+fi
 systemctl daemon-reload
 systemctl enable -q drums-boot.service drums-origin.service
+[ ! -s "$E/image-layer.env" ] || systemctl enable -q drums-image-layer.service
 systemctl enable -q drums-osw.service
 systemctl restart drums-osw.service
 if [ "$PROCVIEW" = 1 ]; then

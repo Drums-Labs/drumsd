@@ -7,6 +7,13 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Running `install.sh` again keeps the host's config.** It used to rewrite `/etc/drums/drumsd.json` and
+  `rootfs-config.json` from its template, so upgrading a tuned host reset its restore permits and price, and pointed
+  `lower` back at the bare base image, dropping any image layer. It now keeps every existing setting. Only the keys
+  that name the release's own files are updated (`install/host_config.py`), and the log names each change.
+  `--regenerate-config` brings back the old behaviour. Image layers are part of the install: with
+  `/etc/drums/image-layer.env`, `install/attach-layer.sh` attaches the layer before the root is inspected, and
+  `drums-image-layer.service` attaches it again after a reboot.
 - **Every read of an env's verdict names an OOM kill since the last step.** The `no_oom_kill` gate was judged at a
   step, at verify, at capture and when the episode ended, but `GET /v1/slots/{id}` and `GET /v1/slots/{id}/gates`
   (the SDK's `refresh()`, `valid()` and `wait_valid()`) and the alive gate's verdict checked app crashes only, and a
