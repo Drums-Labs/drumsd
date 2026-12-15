@@ -7,6 +7,12 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Out-of-band reads: a socket at the read path is the agent's error, not the host's.** The reader resolves the path
+  with `O_PATH`, refuses anything that is not a regular file as the agent's (`not_regular`), and only then re-opens
+  the same inode to read it. Before, opening a socket failed with ENXIO and was reported as a host error, which would
+  have let an agent turn a failing attempt into an infrastructure error. A device node is now never opened. Found by
+  the new adversarial suite (`crates/drumsd-linux/tests/oob_adversarial.rs`, `tests/host/oob_adversarial_host.py`).
+  The flag stays off.
 - **Known env image defects: `crash_env_defects`.** A crash of a listed process is the host's (`invalid_by: "host"`),
   never the agent's. Each entry names the exact process (kernel comm), a reason and the link that tracks the fix.
   verify names it (`env_defects`: `env_defect:<process>`, reason, link) and the audit lists it. The default lists
