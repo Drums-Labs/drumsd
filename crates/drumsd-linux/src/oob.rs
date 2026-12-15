@@ -197,16 +197,19 @@ impl Root {
     /// The bytes of the regular file at `path`, or None if it does not exist. A FIFO, socket or device, or a file past
     /// `max_bytes`, is the agent's error.
     pub fn read(&self, path: &str, lim: &Limits) -> R<Option<Vec<u8>>> {
-        // O_NONBLOCK: opening a FIFO must not wait for a writer; O_NOCTTY: a terminal never becomes ours
-        let Some(fd) = self.open(path, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)? else { return Ok(None) };
-        let mut f = fd_file(fd);
-        let m = f.metadata().map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
+        // resolved with O_PATH, which opens nothing: a FIFO, socket or device the agent left is refused before any
+        // open could block, fail as the host's (a socket gives ENXIO) or have a device's side effects
+        let Some(at) = self.open(path, libc::O_PATH)? else { return Ok(None) };
+        let m = fd_file(at.try_clone().map_err(|e| ReadError::host("io", format!("{path}: {e}")))?)
+            .metadata()
+            .map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
         if m.is_dir() {
             return Err(ReadError::agent("is_a_directory", path.to_string()));
         }
         if !m.is_file() {
             return Err(ReadError::agent("not_regular", format!("{path} is a {}", kind_of(m.file_type()))));
         }
+        let mut f = reopen(&at, path)?;
         if m.len() > lim.max_bytes {
             return Err(ReadError::agent("too_large", format!("{path}: {} bytes, the limit is {}", m.len(), lim.max_bytes)));
         }
@@ -263,8 +266,8 @@ impl Root {
                     t.push(p, format!("symlink:{target}"), lim)?;
                 }
                 "file" => {
-                    let Some(fd) = self.open(&p, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW)? else { continue };
-                    let mut f = fd_file(fd);
+                    let Some(at) = self.open(&p, libc::O_PATH | libc::O_NOFOLLOW)? else { continue };
+                    let mut f = reopen(&at, &p)?;
                     let m = f.metadata().map_err(|e| ReadError::host("io", format!("{p}: {e}")))?;
                     if m.len() > lim.max_bytes {
                         return Err(ReadError::agent("too_large", format!("{p}: {} bytes, the limit is {}", m.len(), lim.max_bytes)));
@@ -282,6 +285,22 @@ impl Root {
         }
         Ok(())
     }
+}
+
+/// The regular file `at` (an O_PATH fd) opened for reading: the same inode, re-opened through /proc/self/fd, never a
+/// path the agent could change in between. The caller has checked it is a regular file.
+fn reopen(at: &OwnedFd, path: &str) -> R<fs::File> {
+    let fdpath = CString::new(format!("/proc/self/fd/{}", at.as_raw_fd())).unwrap();
+    let fd = unsafe { libc::open(fdpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(ReadError::host("io", format!("{path}: {}", io::Error::last_os_error())));
+    }
+    let f = fd_file(unsafe { OwnedFd::from_raw_fd(fd) });
+    let m = f.metadata().map_err(|e| ReadError::host("io", format!("{path}: {e}")))?;
+    if !m.is_file() {
+        return Err(ReadError::agent("not_regular", format!("{path} is a {}", kind_of(m.file_type()))));
+    }
+    Ok(f)
 }
 
 /// What `tree` found.
@@ -699,6 +718,22 @@ mod tests {
         let e = io::Error::other(ReadError::agent("not_regular", "x"));
         assert_eq!(crate::vsandbox::read_error(&e).map(|r| (r.kind, r.by)), Some(("not_regular", By::Agent)));
         assert!(crate::vsandbox::read_error(&io::Error::other("plain")).is_none());
+    }
+
+    #[test]
+    fn a_socket_or_fifo_at_the_path_is_the_agents_never_the_hosts() {
+        // opening a socket fails with ENXIO: before the O_PATH check that was a host "io" error, which let an agent
+        // turn a failing attempt into an infrastructure error (found by tests/oob_adversarial.rs)
+        let (d, r) = root();
+        let _l = std::os::unix::net::UnixListener::bind(d.path().join("sock")).unwrap();
+        mkfifo(&d.path().join("fifo"));
+        let lim = Limits::default();
+        for p in ["/sock", "/fifo"] {
+            let e = r.read(p, &lim).unwrap_err();
+            assert_eq!((e.kind, e.by), ("not_regular", By::Agent), "{p}: {e:?}");
+        }
+        let t = r.tree(&["/".into()], &[], &lim).unwrap();
+        assert_eq!(t.files.get("/sock").map(String::as_str), Some("socket:"));
     }
 
     #[test]

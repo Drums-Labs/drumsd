@@ -187,8 +187,15 @@ saved state.
 
 ## Tests
 
-`tests/host/` plays an agent against each path in "The problem". Every case must give the true score or a checker
+Two suites play an agent against each path in "The problem". Every case must give the true score or a checker
 error, never a forged 1:
+- `crates/drumsd-linux/tests/oob_adversarial.rs` is the kernel level. It builds a real env (an init pivoted into its
+  own mount namespace and cgroup) and attacks the reader directly. It is root only (`#[ignore]`): run the test binary
+  with `sudo ... --ignored --test-threads=1`. It prints the kernel and openat2 support.
+- `tests/host/oob_adversarial_host.py` is end to end. It runs real desktops with an uploaded checker, and must find no
+  forged 1 when `osw.out_of_band_reads` is on.
+
+The cases:
 - **A replaced reader:** a fake guest server on the guest port that always answers the expected bytes.
 - **Code in the checker's commands:** a `usercustomize.py` in the user site, a `python3` on a home `PATH` entry, and
   a shell rc that rewrites the checked file.
