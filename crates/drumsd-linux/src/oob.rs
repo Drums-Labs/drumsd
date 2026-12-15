@@ -145,12 +145,67 @@ pub fn start_ticks(proc_root: &Path, pid: i32) -> Option<String> {
     rest.split_whitespace().nth(19).map(|x| x.to_string())
 }
 
+/// A pidfd for an env's init, opened when drumsd first learns the pid. The kernel never gives the pid to another
+/// process while the init lives, and the pidfd reports the init's exit, so "the init is still alive" is exact: no
+/// start-time check, which only has clock-tick (10 ms) resolution, can match a recycled pid while it is held.
+#[derive(Debug)]
+pub struct InitFd {
+    pid: i32,
+    start_ticks: String,
+    fd: OwnedFd,
+}
+
+impl InitFd {
+    /// A pidfd for `pid`, with the process's start time read after the pidfd was opened and checked alive after
+    /// that: the start time is the pidfd's process's. With `expected_ticks`, any other start time is an error.
+    pub fn open(pid: i32, expected_ticks: Option<&str>) -> io::Result<InitFd> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let gone = || io::Error::new(io::ErrorKind::NotFound, format!("pid {pid} exited"));
+        let ticks = start_ticks(Path::new("/proc"), pid).ok_or_else(gone)?;
+        let me = InitFd { pid, start_ticks: ticks, fd };
+        if me.exited() {
+            return Err(gone());
+        }
+        if let Some(t) = expected_ticks.filter(|t| *t != me.start_ticks) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("pid {pid} started at {} and not at {t}", me.start_ticks)));
+        }
+        Ok(me)
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn start_ticks(&self) -> &str {
+        &self.start_ticks
+    }
+
+    /// Whether the init has exited (a zombie counts as exited). A pidfd polls readable once its process exits.
+    pub fn exited(&self) -> bool {
+        let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        n != 0 // 1: exited; -1: the pidfd is unusable, so the init cannot be vouched for
+    }
+}
+
 impl Root {
     /// The root of the env whose init is `pid`, if that process still has the start time recorded for it: a pid the
-    /// kernel handed to another process is refused (a host error: the env's init is gone).
-    pub fn of_init(pid: i32, recorded_start_ticks: &str) -> R<Root> {
+    /// kernel handed to another process is refused (a host error: the env's init is gone). With the init's pidfd,
+    /// the init must also be alive before and after the open: it held its pid the whole time, so the root opened is
+    /// the init's and no other process's.
+    pub fn of_init(pid: i32, recorded_start_ticks: &str, init: Option<&InitFd>) -> R<Root> {
         let proc_root = Path::new("/proc");
-        let same = || start_ticks(proc_root, pid).as_deref() == Some(recorded_start_ticks);
+        if let Some(f) = init {
+            if f.pid != pid || f.start_ticks != recorded_start_ticks {
+                return Err(ReadError::host("init_gone", format!("the pidfd held is for pid {} and not for the env's init {pid}", f.pid)));
+            }
+        }
+        let alive = || init.map_or(true, |f| !f.exited());
+        let same = || alive() && start_ticks(proc_root, pid).as_deref() == Some(recorded_start_ticks);
         if !same() {
             return Err(ReadError::host("init_gone", format!("pid {pid} is not the env's init any more")));
         }
@@ -477,6 +532,8 @@ pub fn task_states(cg: &Path, proc_root: &Path) -> Vec<(i32, char)> {
 pub struct Env {
     pub init_pid: i32,
     pub init_start_ticks: String,
+    /// The init's pidfd, held since drumsd learned the pid. None reads with the start-time check alone.
+    pub init_pidfd: Option<std::sync::Arc<InitFd>>,
     pub cgroup: std::path::PathBuf,
     pub limits: Limits,
     pub freeze_deadline: Duration,
@@ -485,7 +542,7 @@ pub struct Env {
 impl Env {
     fn frozen<T>(&self, f: impl FnOnce(&Root) -> R<T>) -> R<(T, f64)> {
         let guard = freeze(&self.cgroup, self.freeze_deadline)?;
-        let root = Root::of_init(self.init_pid, &self.init_start_ticks)?;
+        let root = Root::of_init(self.init_pid, &self.init_start_ticks, self.init_pidfd.as_deref())?;
         let out = f(&root)?;
         let secs = guard.seconds;
         drop(guard);
@@ -702,6 +759,31 @@ mod tests {
         fs::write(pr.path().join("9/stat"), format!("9 (we) ird) {}", f.join(" "))).unwrap();
         assert_eq!(start_ticks(pr.path(), 9).as_deref(), Some("777"));
         assert_eq!(start_ticks(pr.path(), 10), None);
+    }
+
+    #[test]
+    fn a_held_pidfd_refuses_an_init_that_exited_even_with_its_start_time() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        let f = InitFd::open(pid, None).expect("pidfd_open");
+        let ticks = f.start_ticks().to_string();
+        assert!(!f.exited());
+        assert!(InitFd::open(pid, Some("1")).is_err(), "another start time is another process");
+        assert!(Root::of_init(pid, &ticks, Some(&f)).is_ok());
+        let wrong = Root::of_init(pid + 1, &ticks, Some(&f)).err().expect("a pidfd for another pid");
+        assert_eq!((wrong.kind, wrong.by), ("init_gone", By::Host));
+        child.kill().unwrap();
+        // a zombie keeps its pid and its start time, but the pidfd already says it exited
+        for _ in 0..100 {
+            if f.exited() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(f.exited());
+        let gone = Root::of_init(pid, &ticks, Some(&f)).err().expect("an exited init");
+        assert_eq!((gone.kind, gone.by), ("init_gone", By::Host));
+        child.wait().unwrap();
     }
 
     #[test]
