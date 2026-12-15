@@ -255,6 +255,8 @@ pub struct Slot {
     pub proxies: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Inputs the env took (steps, resets, task loads): a prefork is handed out only if none came after it started.
     pub inputs: std::sync::atomic::AtomicU64,
+    /// A pidfd for the running tree's init, opened when its pid was learned (out-of-band reads check it).
+    pub init_pidfd: StdMutex<Option<Arc<drumsd_linux::oob::InitFd>>>,
 }
 
 /// Resident capture verbs (`python -m sharedos_rootfs.capture serve`): one JSON request and one JSON reply per line.
@@ -452,6 +454,8 @@ struct RestoreOk {
     old_cg: Option<PathBuf>,
     pid: i32,
     start_ticks: String,
+    /// The init's pidfd, opened before its start time was read (None on a kernel without pidfd_open).
+    pidfd: Option<Arc<drumsd_linux::oob::InitFd>>,
     gates: GateReport,
     timings: BTreeMap<String, f64>,
     hook_dir: PathBuf,
@@ -1130,6 +1134,7 @@ impl Manager {
             targets,
             proxies: StdMutex::new(handles),
             inputs: std::sync::atomic::AtomicU64::new(0),
+            init_pidfd: StdMutex::new(None),
         });
         self.slots.write().unwrap().insert(id.clone(), slot.clone());
         self.release_num(num); // the live slot record holds the number now
@@ -1396,6 +1401,7 @@ impl Manager {
                         let me = self.clone();
                         // the new tree is not in the slot record yet: provisioning steps of this setup run in it
                         let tree = Some((ok.pid, self.episode_cg(num, ok.leaf)));
+                        *slot.init_pidfd.lock().unwrap() = ok.pidfd.clone();
                         let key = scope_key_of(&slot.view.read().unwrap().id, ok.pid);
                         let extra = Some(scope_extra(&key));
                         let r = tokio::task::spawn_blocking(move || me.osw_on("setup", num, &t, extra, tree)).await.map_err(e500)?;
@@ -1470,6 +1476,7 @@ impl Manager {
                     }
                     r.leaf = ok.leaf;
                     r.init_start_ticks = Some(ok.start_ticks.clone());
+                    *slot.init_pidfd.lock().unwrap() = ok.pidfd.clone();
                     r.gates = ok.gates.clone();
                     r.validity = validity;
                     r.cost = cost.clone();
@@ -1691,7 +1698,9 @@ impl Manager {
         }
         let pid = pid.unwrap();
         drop(permit); // CRIU is done with this restore: the next one may start while this one's gates run
-        let start_ticks = procfs::start_ticks(pid).unwrap_or_default();
+        // the pidfd first, then the start time: the start time recorded is the pidfd's process's
+        let pidfd = drumsd_linux::oob::InitFd::open(pid, None).ok().map(Arc::new);
+        let start_ticks = pidfd.as_ref().map(|f| f.start_ticks().to_string()).or_else(|| procfs::start_ticks(pid)).unwrap_or_default();
 
         // 5. kernel-side gates, in parallel
         let ts = Instant::now();
@@ -1834,6 +1843,7 @@ impl Manager {
             old_cg,
             pid,
             start_ticks,
+            pidfd,
             gates,
             timings: t,
             hook_dir,
@@ -3063,17 +3073,24 @@ impl Manager {
             map.values().find(|s| s.view.read().unwrap().num == num && !s.view.read().unwrap().state.is_terminal()).cloned()
         }
         .ok_or_else(|| ApiError::new(409, format!("no live env in slot {num}")))?;
+        let held = slot.init_pidfd.lock().unwrap().clone();
         let v = slot.view.read().unwrap();
         let (pid, ticks, cgroup) = match &target.tree {
-            Some((p, cg)) => (Some(*p), drumsd_linux::oob::start_ticks(std::path::Path::new("/proc"), *p), cg.clone()),
+            Some((p, cg)) => {
+                let ticks = held.as_ref().filter(|f| f.pid() == *p).map(|f| f.start_ticks().to_string());
+                (Some(*p), ticks.or_else(|| drumsd_linux::oob::start_ticks(std::path::Path::new("/proc"), *p)), cg.clone())
+            }
             None => (v.init_pid, v.init_start_ticks.clone(), self.episode_cg(num, v.leaf)),
         };
         let (Some(init_pid), Some(init_start_ticks)) = (pid, ticks) else {
             return Err(ApiError::new(409, format!("env {} has no running tree", v.id)));
         };
+        // the pidfd only when it is this init's (a later restore replaces it); otherwise the start-time check alone
+        let init_pidfd = held.filter(|f| f.pid() == init_pid && f.start_ticks() == init_start_ticks);
         Ok(Some(drumsd_linux::oob::Env {
             init_pid,
             init_start_ticks,
+            init_pidfd,
             cgroup,
             limits: drumsd_linux::oob::Limits { max_bytes: o.oob_max_bytes, max_files: o.oob_max_files },
             freeze_deadline: Duration::from_secs_f64(o.oob_freeze_s.max(0.1)),
@@ -3670,6 +3687,12 @@ impl Manager {
                 targets,
                 proxies: StdMutex::new(handles),
                 inputs: std::sync::atomic::AtomicU64::new(0),
+                // an adopted tree's init: its pidfd is opened now, checked against the start time recorded before
+                init_pidfd: StdMutex::new(
+                    rec2.init_pid
+                        .filter(|_| alive)
+                        .and_then(|p| drumsd_linux::oob::InitFd::open(p, rec2.init_start_ticks.as_deref()).ok().map(Arc::new)),
+                ),
             });
             self.slots.write().unwrap().insert(id.clone(), slot.clone());
             self.put_slot(&slot, |_| {});
