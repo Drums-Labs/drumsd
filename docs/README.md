@@ -35,7 +35,7 @@ valid: restored correctly, isolated, never quarantined.
 | `docs/api.md` | the HTTP routes and the step-argument limit |
 | `examples/` | `rl_loop.py` (a minimal leak-free loop), `fork_and_verify.py`, `concurrency.py` |
 | `api/openapi.json` | the HTTP API (also served at `GET /openapi.json`) |
-| `sdk/` | the Python SDK wheel (standard library only; the same package is `drums-sdk` on PyPI) |
+| `sdk/` | the SDK wheel the release pins in `install/lock.json` (drums-sdk 0.4.0 in v0.2.2; PyPI may be newer) |
 | `CHANGELOG.md`, `docs/release-notes/` | what changed |
 | `install/`, `sources/`, `SHA256SUMS`, `RELEASE_COMMIT` | pinned inputs and source bundles the installer checks |
 

@@ -113,8 +113,10 @@ on hosts that run code you trust. `--procview` (opt-in) gives each env its own m
 
 ## 3. Connect
 
-The SDK is standard-library Python (3.9 or later), published as `drums-sdk`; the release also ships the same wheel
-under `/opt/drums/sdk/` for hosts without PyPI access.
+The SDK is `drums-sdk` on PyPI (Python 3.9 or later; its one dependency is `certifi`). For hosts without PyPI access,
+the release also ships the SDK wheel it pins in `install/lock.json`, under `/opt/drums/sdk/`
+(`pip install /opt/drums/sdk/drums*.whl`). In v0.2.2 that wheel is drums-sdk 0.4.0, which is older than PyPI's and
+uses the standard library only.
 
 ```bash
 python3 -m venv ~/drums-venv
