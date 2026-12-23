@@ -7,6 +7,10 @@ then performance, then pins.
 ## Unreleased
 
 **Correctness**
+- **Out-of-band reads hold a pidfd for the env's init.** A read checks through the pidfd that the init is alive
+  before and after opening its root, so a recycled pid is refused even within the same clock tick as the init's start.
+  Before, the start-time check alone had 10 ms resolution. drumsd opens the pidfd when it restores or adopts a tree.
+  Without pidfd_open (Linux before 5.3), reads keep the start-time check. The flag stays off.
 - **Out-of-band reads: a socket at the read path is the agent's error, not the host's.** The reader resolves the path
   with `O_PATH`, refuses anything that is not a regular file as the agent's (`not_regular`), and only then re-opens
   the same inode to read it. Before, opening a socket failed with ENXIO and was reported as a host error, which would

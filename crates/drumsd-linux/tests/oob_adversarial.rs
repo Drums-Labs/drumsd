@@ -118,7 +118,7 @@ impl Env {
     }
 
     fn reader(&self) -> Root {
-        Root::of_init(self.init, &self.ticks).expect("the init's root")
+        Root::of_init(self.init, &self.ticks, None).expect("the init's root")
     }
 
     fn p(&self, rel: &str) -> PathBuf {
@@ -376,15 +376,15 @@ fn a_recycled_pid_is_refused_as_the_hosts() {
     // for minutes before any verify; this waits a few ticks so the test plays that case
     std::thread::sleep(Duration::from_millis(100));
     let (pid, ticks) = (e.init, e.ticks.clone());
-    assert!(Root::of_init(pid, &ticks).is_ok());
-    let bad = Root::of_init(pid, "1").err().expect("another start time is another process");
+    assert!(Root::of_init(pid, &ticks, None).is_ok());
+    let bad = Root::of_init(pid, "1", None).err().expect("another start time is another process");
     assert_eq!((bad.kind, bad.by), ("init_gone", By::Host));
     unsafe {
         libc::kill(pid, libc::SIGKILL);
         libc::waitpid(pid, std::ptr::null_mut(), 0);
     }
     e.others.retain(|&p| p != pid);
-    let gone = Root::of_init(pid, &ticks).err().expect("the init exited");
+    let gone = Root::of_init(pid, &ticks, None).err().expect("the init exited");
     assert_eq!((gone.kind, gone.by), ("init_gone", By::Host));
     // hand the same pid to a new process (ns_last_pid), then read as if it were the init
     let mut reused = None;
@@ -409,7 +409,48 @@ fn a_recycled_pid_is_refused_as_the_hosts() {
     }
     let Some(child) = reused else { panic!("could not get pid {pid} reused (a busy host?): rerun") };
     e.others.push(child);
-    let recycled = Root::of_init(pid, &ticks).err().expect("a recycled pid must never be read as the env");
+    let recycled = Root::of_init(pid, &ticks, None).err().expect("a recycled pid must never be read as the env");
+    assert_eq!((recycled.kind, recycled.by), ("init_gone", By::Host));
+}
+
+#[test]
+#[ignore]
+fn with_the_init_pidfd_held_a_pid_recycled_within_the_same_tick_is_refused() {
+    let mut e = Env::new();
+    // no wait here: the recycled process may well have the init's start time, and the pidfd must still tell them apart
+    let (pid, ticks) = (e.init, e.ticks.clone());
+    let f = oob::InitFd::open(pid, Some(&ticks)).expect("the init's pidfd");
+    assert!(Root::of_init(pid, &ticks, Some(&f)).is_ok());
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    e.others.retain(|&p| p != pid);
+    let mut reused = None;
+    for _ in 0..50 {
+        fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).unwrap();
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        if child == pid {
+            reused = Some(child);
+            break;
+        }
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+    }
+    let Some(child) = reused else { panic!("could not get pid {pid} reused (a busy host?): rerun") };
+    e.others.push(child);
+    let same_tick = oob::start_ticks(Path::new("/proc"), child).as_deref() == Some(ticks.as_str());
+    println!("RECYCLED same_start_ticks={same_tick}");
+    let recycled = Root::of_init(pid, &ticks, Some(&f)).err().expect("a recycled pid must never be read as the env");
     assert_eq!((recycled.kind, recycled.by), ("init_gone", By::Host));
 }
 

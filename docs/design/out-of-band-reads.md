@@ -64,8 +64,11 @@ episode's cgroup (`episode_cg`) and waits for `cgroup.events` to report `frozen 
 ### 2. Read through the env's own root, confined
 
 drumsd opens the env's root as root on the host: `/proc/<init_pid>/root`.
-- **Process check.** drumsd checks the pid against the slot's recorded `init_start_ticks`, so a recycled pid is
-  refused.
+- **Process check.** drumsd holds a pidfd for the init from the moment it learns the pid (a restore, or adopting a
+  running tree after a daemon restart). The start time is read after the pidfd is opened, so it is that process's.
+  Each read checks that the init is alive through the pidfd before and after opening its root. A live process keeps
+  its pid, so the root opened is the init's. The recorded `init_start_ticks` is still checked as well. On its own it
+  has clock-tick (10 ms) resolution, so a pid recycled within the init's first tick could have matched it.
 - **The init's view.** The root is the init's mount namespace, so a mount the agent made in a namespace of its own
   (the env's seccomp filter allows user namespaces, which Chrome's sandbox needs) is not seen.
 - **Path resolution.** Every path is resolved with `openat2(root, path, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`. A
@@ -209,7 +212,8 @@ The cases:
   checked file). It must be invisible to the init's view: the read returns the file's real bytes.
 - **The classification (decision 6):** every row of its table, both kinds.
 - **Host-side parsing (decision 7):** the zip bomb, malformed sqlite and pathological PDF cases.
-- **A recycled pid:** the init exits and its pid is reused before the read.
+- **A recycled pid:** the init exits and its pid is reused before the read. With the pidfd held, this is refused
+  even when the new process has the init's start time.
 - **A stuck freeze:** a task in uninterruptible sleep makes the freeze miss its deadline.
 
 ## Rollout
