@@ -6,6 +6,12 @@ then performance, then pins.
 
 ## Unreleased
 
+**Install**
+- **The installer works on Ubuntu 24.04 images newer than its package snapshot.** AWS's image of 2026-12-18 has newer
+  builds of packages that must match pinned ones exactly, and the install stopped with "held broken packages". When the
+  pins do not fit the host's image, the same packages now come from the current Ubuntu archive, never older than the
+  pin, and the install log names each one that differs (`install/apt-follow.sh`).
+
 **Correctness**
 - **Out-of-band reads: a socket at the read path is the agent's error, not the host's.** The reader resolves the path
   with `O_PATH`, refuses anything that is not a regular file as the agent's (`not_regular`), and only then re-opens
