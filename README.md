@@ -59,7 +59,8 @@ installer downloads from, and how many environments fit: [docs/host-requirements
 A release is one self-contained tarball, `drums-release-<commit>.tar.gz`, from the
 [releases page](https://github.com/Drums-Labs/drumsd/releases). Every input it needs (apt snapshot, the OSWorld image,
 the drums-criu and SDK commits, the Rust toolchain, a hashed Python lock) is pinned in `install/lock.json` and verified;
-the first mismatch stops the install.
+the first mismatch stops the install. One exception: on an Ubuntu image newer than the snapshot, the apt packages come
+from the current Ubuntu 24.04 archive, never older than the pinned versions, and the install log names the differences.
 
 ```bash
 tar xzf drums-release-*.tar.gz

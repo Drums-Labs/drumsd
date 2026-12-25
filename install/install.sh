@@ -15,7 +15,8 @@
 # code from this same tarball, so they catch corruption, not tampering: proof of origin is the separately downloaded
 # verify-release.sh, run before you unpack (docs/install.md).
 # Every input is pinned in install/lock.json (apt snapshot + versions, file URLs + sha256, source commits, Rust toolchain,
-# hashed Python lock) and checked before use; the first mismatch stops the install.
+# hashed Python lock) and checked before use; the first mismatch stops the install. On an Ubuntu image newer than the
+# snapshot the apt packages come from the current archive, never older than their pins (install/apt-follow.sh).
 # The API is bound to 127.0.0.1 unless --remote is given (--remote serves plain HTTP with a bearer token on every
 # interface: prefer the ssh tunnel the banner shows). Takes 7-15 min on a 16-vCPU host; a progress line every 30 s.
 # The API token is written to /etc/drums/token (root only, 0600) and never printed; the banner prints its path.
@@ -107,9 +108,10 @@ SNAP=$(lk apt.snapshot)
 mapfile -t PKGS < <(python3 -c "import json; d=json.load(open('$LOCK'))['apt']['packages']; [print(f'{k}={v}') for k,v in d.items()]")
 # the snapshot service and the mirrors fail transiently (503, "mirror sync in progress"): bounded retry with backoff,
 # every failed attempt logged and its output kept; the snapshot pin and the version check below are unchanged
+RETRY_LOG_DIR="$D"; mkdir -p "$D"
 . "$REL/install/retry.sh"
 . "$REL/install/libc-follow.sh"
-RETRY_LOG_DIR="$D"; mkdir -p "$D"
+. "$REL/install/apt-follow.sh"
 say "apt: ${#PKGS[@]} pinned packages from snapshot.ubuntu.com ($SNAP); 1-10 min depending on the snapshot service"
 with_progress "apt update" retry "apt update (snapshot $SNAP)" apt-get update -qq --snapshot "$SNAP" || die "apt update (snapshot $SNAP), ${DRUMS_RETRY_ATTEMPTS:-5} attempts"
 # a host image newer than the snapshot (its libc6 ahead of the snapshot's libc6-dev) would stop the install with "held
@@ -118,11 +120,14 @@ libc_dev_follow "$SNAP" || die "apt: libc6-dev for the host's libc6 $(dpkg-query
 # --allow-downgrades: an install over a host where unattended-upgrades moved a pinned package (sota-t2b-a: ca-certificates,
 # python3-pil) is put back to the pinned version; the lock, not the host, decides. The timer is stopped below so it
 # does not happen again on a Drums host (a reinstall on a stale host is the owner's call, with the pins).
-with_progress "apt install" retry "apt install" apt-get install -y -q --no-install-recommends --allow-downgrades --snapshot "$SNAP" "${PKGS[@]}" > "$D/apt-install.log" 2>&1 || { tail -30 "$D/apt-install.log"; die "apt install"; }
+# a host image newer than the snapshot may not fit the pins at all: then the same packages come from the current archive
+# (install/apt-follow.sh)
+with_progress "apt install" apt_install_pinned "$SNAP" "${PKGS[@]}" > "$D/apt-install.log" 2>&1 || { tail -30 "$D/apt-install.log"; die "apt install"; }
+grep '\] apt: ' "$D/apt-install.log" || true
 systemctl disable --now unattended-upgrades.service apt-daily-upgrade.timer apt-daily.timer > /dev/null 2>&1 || true
 for pv in "${PKGS[@]}"; do
   p=${pv%%=*}; want=${pv#*=}; got=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null || true)
-  [ "$got" = "$want" ] || die "package $p is $got, pinned $want"
+  apt_version_ok "$got" "$want" || die "package $p is $got, pinned $want"
 done
 dpkg-query -W -f='${Package}\t${Version}\n' | sort > "$D/packages-installed.txt"
 phase apt $t

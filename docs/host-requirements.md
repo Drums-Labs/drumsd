@@ -31,7 +31,7 @@ Measured on c8i.4xlarge, 2026-10-30: after the install `/` had 31 GB used, `/var
 | host | for |
 |---|---|
 | snapshot.ubuntu.com | the pinned apt packages |
-| archive.ubuntu.com (HTTP) | one pinned .deb (the Xorg dummy driver) |
+| archive.ubuntu.com (HTTP), or the mirror your image is set to | one pinned .deb (the Xorg dummy driver); the apt packages when the host's image is newer than the snapshot |
 | huggingface.co (and its download CDN) | the OSWorld image (11.4 GB zip) |
 | github.com | the pinned OSWorld checkout |
 | static.rust-lang.org, index.crates.io, static.crates.io | the pinned Rust toolchain and drumsd's locked crates |

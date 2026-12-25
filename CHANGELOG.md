@@ -4,6 +4,17 @@ Releases are tagged `vX.Y.Z` on this repository (the Cargo crate version, 0.4.3 
 came from and is not aligned with the release tags). Entries say what changed, correctness first, then security,
 then performance, then pins.
 
+## v0.2.3
+
+Only the installer changed. The daemon, the checkpoint engine, the SDK and the desktop image are those of v0.2.2.
+
+**Installer**
+- **Installs on Ubuntu 24.04 images newer than the release's package snapshot.** Ubuntu's image of 2026-12-18 has newer
+  builds of packages that must match pinned ones exactly (`gcc-14-base`, the `python3.12` packages, `libjq1`), so
+  v0.2.2 stopped with "held broken packages". The installer still tries its pinned versions first. When they do not fit
+  the host's image, it takes the same packages from the current Ubuntu 24.04 archive. None may be older than its pin, and
+  the install log names each one that differs (`install/apt-follow.sh`).
+
 ## v0.2.2, 2026-11-24
 
 **Release packaging**
